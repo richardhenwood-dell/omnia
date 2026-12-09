@@ -27,6 +27,13 @@ Usage in test files::
     tl = TestLogger(tc["title"], tc["id"])
 """
 
+# ── External contract remote constants ───────────────────────────────────
+# Timeout for orchestrator provision + pxeboot on external OIM
+ORCHESTRATOR_REMOTE_TIMEOUT = 10800  # 3 hours
+# File names for orchestrator outputs fetched from external OIM
+ORCHESTRATOR_INVENTORY_FILENAME = "orchestrator_inventory.yml"
+ORCHESTRATOR_BMC_GROUP_FILENAME = "bmc_group_data.csv"
+
 TEST_CASES = {
     # ── Deploy (one per scenario) ─────────────────────────────────────────
     "deploy_validate": {
@@ -150,14 +157,6 @@ TEST_CASES = {
         "title": "Verify aarch64 node is ARM architecture",
     },
     # ── Build — naming convention (IMGBM_FVT_BUILD_V013-017) ─────────────────────────
-    "registry_naming_ib_x86_64": {
-        "id": "IMGBM_FVT_BUILD_V013",
-        "title": "Verify image-builder registry naming (-imgbld suffix, x86_64)",
-    },
-    "s3_naming_ib_x86_64": {
-        "id": "IMGBM_FVT_BUILD_V014",
-        "title": "Verify image-builder S3 naming (-imgbld suffix, x86_64)",
-    },
     "registry_naming_th_x86_64": {
         "id": "IMGBM_FVT_BUILD_V015",
         "title": "Verify image-thrillhouse registry naming (-imgth suffix, x86_64)",
@@ -165,10 +164,6 @@ TEST_CASES = {
     "s3_naming_th_x86_64": {
         "id": "IMGBM_FVT_BUILD_V016",
         "title": "Verify image-thrillhouse S3 naming (-imgth suffix, x86_64)",
-    },
-    "artifact_suffix_isolation": {
-        "id": "IMGBM_FVT_BUILD_V017",
-        "title": "Verify -imgbld and -imgth artifact paths are fully isolated",
     },
     # -- Build: catalog reuse and rebuild policy ---------------------------
     "catalog_first_build": {
@@ -195,24 +190,16 @@ TEST_CASES = {
         "id": "IMGBM_FVT_CATALOG_REUSE_V006",
         "title": "Rebuild a dictionary hit with a missing S3 artifact",
     },
-    "catalog_switch_to_thrillhouse": {
-        "id": "IMGBM_FVT_CATALOG_REUSE_V007",
-        "title": "Build new artifacts after switching to image-thrillhouse",
-    },
-    "catalog_switch_to_image_builder": {
-        "id": "IMGBM_FVT_CATALOG_REUSE_V008",
-        "title": "Select image-builder artifacts after switching back",
-    },
     "catalog_versioned_output": {
-        "id": "IMGBM_FVT_CATALOG_REUSE_V009",
+        "id": "IMGBM_FVT_CATALOG_REUSE_V007",
         "title": "Write catalog-versioned image status and identity",
     },
     "config_mode_cache_isolation": {
-        "id": "IMGBM_FVT_CATALOG_REUSE_V010",
+        "id": "IMGBM_FVT_CATALOG_REUSE_V008",
         "title": "Keep config-mode cache and backup behavior independent",
     },
     "catalog_suite_restores_target_state": {
-        "id": "IMGBM_FVT_CATALOG_REUSE_V011",
+        "id": "IMGBM_FVT_CATALOG_REUSE_V009",
         "title": "Restore target state after catalog-reuse E2E scenarios",
     },
     # ── Precheck ──────────────────────────────────────────────────────────
@@ -248,6 +235,118 @@ TEST_CASES = {
     "repo_ssl_verify_applied": {
         "id": "IMGBM_FVT_VALIDATE_V004",
         "title": "Verify repo_ssl_verify is wired into build templates",
+    },
+    # ── Validate — external repo_manager contract (Phase 1: remote OIM) ────
+    "deploy_external_repo_manager_e2e": {
+        "id": "IMGBM_FVT_VALIDATE_E005",
+        "title": "Phase 1: run repo_manager on external OIM, fetch contract",
+    },
+    "deploy_phase1_build": {
+        "id": "IMGBM_FVT_VALIDATE_E006",
+        "title": "Phase 1: build images using fetched external contract",
+    },
+    # ── Validate — external repo_manager contract (deploy) ─────────────────
+    "deploy_external_contract": {
+        "id": "IMGBM_FVT_VALIDATE_E002",
+        "title": "Deploy validate with external repo_status.yml",
+    },
+    "deploy_external_contract_sentinel_url": {
+        "id": "IMGBM_FVT_VALIDATE_E003",
+        "title": "External repo_status sentinel URL is consumed from staged file",
+    },
+    "deploy_external_contract_invalid_status": {
+        "id": "IMGBM_FVT_VALIDATE_E004",
+        "title": "External repo_status invalid status is rejected by build playbook",
+    },
+    # ── Validate — external repo_manager contract (verify) ───────────────
+    "external_contract_minimal": {
+        "id": "IMGBM_FVT_VALIDATE_V005",
+        "title": "External contract: minimal status passes full pipeline",
+    },
+    "external_contract_multi_version": {
+        "id": "IMGBM_FVT_VALIDATE_V006",
+        "title": "External contract: multi-version status parses correctly",
+    },
+    "external_contract_aarch64_only": {
+        "id": "IMGBM_FVT_VALIDATE_V007",
+        "title": "External contract: aarch64-only repos accepted",
+    },
+    "external_contract_custom_port": {
+        "id": "IMGBM_FVT_VALIDATE_V008",
+        "title": "External contract: explicit port propagates to consumer",
+    },
+    "external_contract_url_port": {
+        "id": "IMGBM_FVT_VALIDATE_V009",
+        "title": "External contract: port derived from URL",
+    },
+    "external_contract_cert_path": {
+        "id": "IMGBM_FVT_VALIDATE_V010",
+        "title": "External contract: certificate metadata propagates",
+    },
+    "external_contract_empty_cert": {
+        "id": "IMGBM_FVT_VALIDATE_V011",
+        "title": "External contract: empty cert for internet source",
+    },
+    "external_contract_producer_ignored": {
+        "id": "IMGBM_FVT_VALIDATE_V012",
+        "title": "External contract: producer metadata ignored by consumer",
+    },
+    "external_contract_priority": {
+        "id": "IMGBM_FVT_VALIDATE_V013",
+        "title": "External contract: priority values propagate",
+    },
+    "external_contract_failed_rejected": {
+        "id": "IMGBM_FVT_VALIDATE_V014",
+        "title": "External contract: failed status rejected",
+    },
+    "external_contract_missing_repos": {
+        "id": "IMGBM_FVT_VALIDATE_V015",
+        "title": "External contract: missing repositories rejected",
+    },
+    "external_contract_empty_repos": {
+        "id": "IMGBM_FVT_VALIDATE_V016",
+        "title": "External contract: empty repositories rejected",
+    },
+    "external_contract_mixed_arch": {
+        "id": "IMGBM_FVT_VALIDATE_V017",
+        "title": "External contract: mixed architecture separates repo lists",
+    },
+    "external_contract_internet_sample": {
+        "id": "IMGBM_FVT_VALIDATE_V018",
+        "title": "External contract: bundled internet sample passes pipeline",
+    },
+    "external_contract_pulp_sample": {
+        "id": "IMGBM_FVT_VALIDATE_V019",
+        "title": "External contract: bundled Pulp sample passes pipeline",
+    },
+    "external_contract_additional_props": {
+        "id": "IMGBM_FVT_VALIDATE_V020",
+        "title": "External contract: additional top-level properties allowed",
+    },
+    "external_contract_repo_extra_fields": {
+        "id": "IMGBM_FVT_VALIDATE_V021",
+        "title": "External contract: repo entries may carry extra fields",
+    },
+    "external_contract_source_is_external": {
+        "id": "IMGBM_FVT_VALIDATE_V022",
+        "title": "External contract: live repo_status repositories are on an external host",
+    },
+    "external_contract_local_source_rejected": {
+        "id": "IMGBM_FVT_VALIDATE_V023",
+        "title": "External contract: a repo_status pointing at this OIM is rejected",
+    },
+    "external_contract_host_pin_mismatch": {
+        "id": "IMGBM_FVT_VALIDATE_V024",
+        "title": "External contract: repo host differing from external_repo_host is rejected",
+    },
+    # ── Validate — Phase 2: cleanup ──────────────────────────────────────
+    "cleanup_remote_repo_manager": {
+        "id": "IMGBM_FVT_VALIDATE_E007",
+        "title": "Phase 2: clean repo_manager on external OIM and verify removal",
+    },
+    "cleanup_local_staging": {
+        "id": "IMGBM_FVT_VALIDATE_E008",
+        "title": "Phase 2: remove local contract staging directory",
     },
     # ── Cleanup ───────────────────────────────────────────────────────────
     "deploy_cleanup_images": {
@@ -292,7 +391,8 @@ TEST_CASES = {
     },
     "credentials_removed": {
         "id": "IMGBM_FVT_CLEANUP_V008",
-        "title": "Verify credential artifacts removed after cleanup",
+        "title": "Verify credential artifacts removed (cleanup_credentials: true) "
+                 "or preserved (false) after cleanup",
     },
     # ── Non-functional tests ────────────────────────────────────────────
     "prepare_performance": {
@@ -313,11 +413,15 @@ TEST_CASES = {
     },
     # ── Non-functional security (file permissions / ownership) ──────────
     "minio_quadlet_permissions": {
-        "id": "IMGBM_NFT_SECURITY_001",
+        "id": "IMGBM_NFT_005",
         "title": "NFT: MinIO quadlet is 0600 root:root",
     },
     "s3cfg_permissions": {
-        "id": "IMGBM_NFT_SECURITY_002",
+        "id": "IMGBM_NFT_006",
         "title": "NFT: /root/.s3cfg is 0600 root:root",
+    },
+    "deploy_full_playbook": {
+        "id": "IMGBM_FVT_FULL_PLAYBOOK_E001",
+        "title": "Deploy image_build_manager (complete playbook, no tags)",
     },
 }

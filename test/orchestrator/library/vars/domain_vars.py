@@ -30,7 +30,9 @@ FVT_TAGS: list[str] = [
     "prepare",
     "provision",
     "pxeboot",
+    "reboot",
     "cleanup",
+    "validate",
 ]
 
 # =====================================================================
@@ -74,6 +76,14 @@ MARKERS: list[str] = [
     "idempotency",
     "security",
     "lifecycle",
+    "ipoib",
+    "fault_injection",
+    "reprovision",
+    "local_storage",
+    "node_remove",
+    "node_add",
+    "token_renew",
+    "topolvm",
 ]
 
 # =====================================================================
@@ -87,6 +97,7 @@ SUITES: dict[str, list[str]] = {
         "storage",
         "dependencies",
         "inputs",
+        "ipoib_inputs",
     ],
     "prepare": [
         "openchami",
@@ -96,6 +107,7 @@ SUITES: dict[str, list[str]] = {
     "provision": [
         "openchami",
     ],
+    "reboot": [],
     "pxeboot": [
         "connectivity",
         "cloudinit",
@@ -121,6 +133,9 @@ SUITES: dict[str, list[str]] = {
         "kubernetes_recovery",
         "slurm_recovery",
         "slurm_lifecycle",
+        "kubernetes_lifecycle",
+        "ipoib_network",
+        "ipoib_resilience",
     ],
     "cleanup": [
         "openchami",
@@ -129,6 +144,7 @@ SUITES: dict[str, list[str]] = {
         "kubernetes",
         "artifacts",
         "credentials",
+        "nfs_shares",
     ],
 }
 
@@ -148,4 +164,4 @@ SUITE_EXEC_OWNERS: dict[str, list[str]] = {}
 # Tags excluded from "all" verify (run only when explicit)
 # =====================================================================
 
-EXCLUDE_TAGS: list[str] = ["cleanup"]
+EXCLUDE_TAGS: list[str] = ["cleanup", "validate"]

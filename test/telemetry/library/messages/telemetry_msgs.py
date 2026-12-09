@@ -156,8 +156,8 @@ TEST_LOG_MSGS = {
     "idrac_pod_count_mismatch": "iDRAC pod count mismatch",
 
     # iDRAC MySQL data
-    "idrac_mysql_verified": "MySQL data verified in all {count} iDRAC pods",
-    "idrac_mysql_missing": "MySQL data missing in {count} iDRAC pod(s)",
+    "idrac_mysql_verified": "MySQL matches bmc_group_data.csv in all {count} iDRAC pods",
+    "idrac_mysql_missing": "MySQL does not match bmc_group_data.csv in {count} iDRAC pod(s)",
 
     # iDRAC receiver
     "idrac_receiver_collecting": "All {count} iDRAC receivers collecting metrics",
@@ -218,10 +218,10 @@ TEST_LOG_MSGS = {
     ),
     "csi_exporter_metrics": "CSI Volume Exporter metrics: {details}",
     "csi_driver_deployed": (
-        "CSI Driver for PowerScale (isilon-controller) deployment verified: {details}"
+        "PowerScale CSI driver restart check passed: {details}"
     ),
     "csi_driver_failed": (
-        "CSI Driver for PowerScale (isilon-controller) deployment failed: {details}"
+        "PowerScale CSI driver restart check failed: {details}"
     ),
     "health_monitor_container": "external-health-monitor-controller container verified: {details}",
     "health_monitor_container_failed": (
@@ -266,7 +266,6 @@ TEST_LOG_MSGS = {
     "config_value_incorrect": (
         "Configuration value incorrect: {key} expected {expected}, got {actual}"
     ),
-    "python_package_installed": "Python package installed: {package}",
     "git_repo_cloned": "Git repo cloned: {repo}",
     "git_repo_not_cloned": "Git repo not cloned: {repo}",
     "deployment_success": "Deployment successful: {component}",
@@ -292,6 +291,49 @@ TEST_LOG_MSGS = {
     ),
     "powerscale_channel_all_passed": (
         "All PowerScale metrics/logs channel transitions validated"
+    ),
+
+    # Phase 4: external contract telemetry setup
+    "telemetry_remote_oim_ready": "External OIM ready: {details}",
+    "telemetry_remote_oim_failed": "External OIM not ready: {error}",
+    "telemetry_remote_repo_manager_started": (
+        "Running repo_manager on external OIM {ip} (tags={tags})"
+    ),
+    "telemetry_remote_repo_manager_failed": (
+        "repo_manager failed on external OIM (rc={rc}, duration={duration:.1f}s)"
+    ),
+    "telemetry_remote_imgbm_failed": (
+        "image_build_manager failed on external OIM (rc={rc}): {error}"
+    ),
+    "telemetry_remote_orchestrator_started": (
+        "Running orchestrator (provision+pxeboot) on external OIM {ip}"
+    ),
+    "telemetry_remote_orchestrator_failed": (
+        "Orchestrator failed on external OIM (rc={rc}): {error}"
+    ),
+    "telemetry_remote_deploy_ok": (
+        "repo_manager, image_build_manager and orchestrator completed on {ip}"
+    ),
+    "telemetry_fetch_outputs_started": (
+        "Fetching orchestrator outputs from OIM1 ({ip})..."
+    ),
+    "telemetry_fetch_outputs_failed": (
+        "Failed to fetch orchestrator outputs: {error}"
+    ),
+    "telemetry_configure_packages_started": (
+        "Configuring telemetry_packages.yml for OIM1 cluster..."
+    ),
+    "telemetry_configure_packages_failed": (
+        "Failed to configure telemetry_packages.yml: {error}"
+    ),
+    "telemetry_ssh_keys_started": (
+        "Propagating SSH keys to K8s nodes..."
+    ),
+    "telemetry_ssh_keys_failed": (
+        "Failed to propagate SSH keys to nodes: {error}"
+    ),
+    "telemetry_fetch_configure_ok": (
+        "Outputs fetched from {ip}, telemetry configured, SSH keys on {nodes} node(s)"
     ),
 }
 
@@ -366,12 +408,15 @@ TEST_ASSERT_MSGS = {
 
     # iDRAC MySQL data
     "idrac_mysql_missing": (
-        "MySQL data missing in {count} iDRAC pod(s)\n"
+        "MySQL does not match bmc_group_data.csv in {count} iDRAC pod(s)\n"
         "HOW TO FIX:\n"
         "  1. kubectl exec <pod> -n telemetry -c mysqldb -- "
         "sh -c 'MYSQL_PWD=\"$MYSQL_PASSWORD\" mysql -u\"$MYSQL_USER\" "
-        "\"$MYSQL_DATABASE\" -e \"SELECT * FROM services\"'\n"
-        "  2. Check idrac-telemetry-receiver logs\n"
+        "\"$MYSQL_DATABASE\" -e \"SELECT ip FROM services\"'\n"
+        "  2. Check idrac_telemetry_report.yml 'Telemetry not supported IPs List'\n"
+        "  3. Remove stale/duplicate rows or fix the BMC registration\n"
+        "  4. Re-run telemetry deploy\n"
+        "DETAILS:\n"
     ),
 
     # iDRAC receiver
@@ -696,7 +741,7 @@ TEST_ASSERT_MSGS = {
         "  3. Check vmagent logs: kubectl logs -n telemetry <vmagent-pod>\n"
     ),
     "csi_driver_failed": (
-        "CSI Driver for PowerScale (isilon-controller) deployment failed: {details}\n"
+        "PowerScale CSI driver restart check failed: {details}\n"
         "HOW TO FIX:\n"
         "  1. kubectl get pods -n kube-system | grep isilon-controller\n"
         "  2. kubectl logs statefulset/isilon-controller -n kube-system\n"
@@ -840,6 +885,36 @@ TEST_ASSERT_MSGS = {
         "metrics={expected_metrics}, logs={expected_logs}; got "
         "metrics={actual_metrics}, logs={actual_logs}"
     ),
+
+    # Phase 4: external contract telemetry setup
+    "telemetry_remote_oim_not_ready": (
+        "External OIM not ready: {error}. "
+        "Verify OIM1 is reachable and Omnia is installed."
+    ),
+    "telemetry_remote_repo_manager_failed": (
+        "repo_manager failed on external OIM {ip} (rc={rc}, duration={duration:.1f}s). "
+        "Check the repo_manager logs on the external OIM."
+    ),
+    "telemetry_remote_imgbm_failed": (
+        "image_build_manager failed on external OIM (rc={rc}). "
+        "Check the image_build_manager logs on the external OIM."
+    ),
+    "telemetry_remote_orchestrator_failed": (
+        "Orchestrator failed on external OIM (rc={rc}): {error}. "
+        "Check the orchestrator logs on the external OIM."
+    ),
+    "telemetry_fetch_outputs_failed": (
+        "Failed to fetch orchestrator outputs from external OIM: {error}. "
+        "Verify orchestrator completed successfully on OIM1."
+    ),
+    "telemetry_configure_packages_failed": (
+        "Failed to configure telemetry_packages.yml: {error}. "
+        "Verify telemetry input files exist and are writable."
+    ),
+    "telemetry_ssh_keys_failed": (
+        "Failed to propagate SSH keys to K8s nodes: {error}. "
+        "Verify nodes are reachable and SVT_NODE_PASSWORD is set."
+    ),
 }
 
 
@@ -848,8 +923,6 @@ LDMS_LOG_MSGS = {
     "ldms_data_found": "LDMS data verified for {count} instances from {hosts} hosts",
     "ldms_data_missing": "LDMS data missing for {count} instance(s)",
     "ldms_verifying": "Verifying LDMS data in Kafka topic '{topic}'",
-    "ldms_earliest_found": "Earliest LDMS data found for {count} hosts",
-    "ldms_earliest_missing": "Earliest LDMS data missing for hosts: {missing}",
 }
 
 

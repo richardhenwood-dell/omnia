@@ -18,6 +18,8 @@ LDMS Telemetry — Variables and Constants.
 Component names, service names, and configuration paths for LDMS telemetry.
 """
 
+import re
+
 # =============================================================================
 # LDMS K8S COMPONENT NAMES
 # =============================================================================
@@ -39,16 +41,11 @@ LDMS_KAFKA_TOPIC = "ldms"
 # =============================================================================
 
 # Functional groups in orchestrator inventory that run LDMS samplers
-# These are the exact group names with architecture suffixes
-LDMS_FUNCTIONAL_GROUPS = [
-    "slurm_control_node_x86_64",
-    "slurm_node_x86_64",
-    "slurm_node_aarch64",
-    "login_node_x86_64",
-    "login_node_aarch64",
-    "login_compiler_node_x86_64",
-    "login_compiler_node_aarch64",
-]
+# Matches "<role>_rhel_10_<0|2>_<arch>" group names
+LDMS_FUNCTIONAL_GROUP_PATTERN = re.compile(
+    r"^(?:slurm_control_node|slurm_node|login_node|login_compiler_node)"
+    r"_rhel_10_(?:0|2)_(?:x86_64|aarch64)$"
+)
 
 # =============================================================================
 # LDMS SAMPLER SERVICE AND PATHS (on Slurm nodes)
@@ -68,6 +65,23 @@ LDMS_BINARY_PATH = "/opt/ovis-ldms/sbin/ldmsd"
 
 # LDMS package name
 LDMS_PACKAGE_NAME = "ovis-ldms"
+
+# =============================================================================
+# LDMS DATA IN VICTORIAMETRICS (Vector-LDMS bridge)
+# =============================================================================
+
+# Vector-LDMS writes every numeric LDMS field as ldms_<schema>_<field> with the
+# labels source_subsystem="ldms", instance=<hostname> and plugin=<schema>
+# (src/telemetry/roles/deploy_ldms/templates/vector/vector-ldms-config.toml.j2).
+# The query returns the newest sample time of every host/plugin series.
+LDMS_VM_LATEST_QUERY = (
+    'max by (instance, plugin) (timestamp({source_subsystem="ldms"}))'
+)
+# A host/plugin is fresh when its newest sample is at most this old.
+LDMS_VM_FRESH_SECONDS = 300
+# Polls while the bridge batches the first samples into VictoriaMetrics.
+LDMS_VM_POLL_ATTEMPTS = 12
+LDMS_VM_POLL_INTERVAL_SECONDS = 10
 
 # =============================================================================
 # LDMS LOG MESSAGES
@@ -93,8 +107,6 @@ LDMS_LOG_MSGS = {
     "package_not_installed": "LDMS package not installed on {count} nodes",
     "kafka_data_verifying": "Verifying latest LDMS data in Kafka topic",
     "kafka_data_success": "LDMS latest data verified for all {count} hosts",
-    "kafka_earliest_verifying": "Verifying earliest LDMS data in Kafka topic",
-    "kafka_earliest_success": "LDMS earliest data found for {count} hosts",
 }
 
 # =============================================================================
@@ -109,7 +121,6 @@ LDMS_ASSERT_MSGS = {
     "sampler_plugins_mismatch": "LDMS plugin mismatch on: {nodes}",
     "package_not_installed": "LDMS package not installed on: {nodes}",
     "kafka_data_missing": "LDMS data missing from: {hosts}",
-    "kafka_earliest_missing": "No LDMS earliest data found in Kafka topic",
 }
 
 # =============================================================================

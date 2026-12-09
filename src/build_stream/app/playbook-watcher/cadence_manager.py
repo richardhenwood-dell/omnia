@@ -42,7 +42,7 @@ import re
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Thread, Event
 from typing import Optional, Dict, Any
@@ -70,6 +70,12 @@ CADENCE_CONFIG_KEYS = {
     "sync_poll_interval_seconds",
 }
 GITLAB_PROJECT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+GITLAB_MODE_HOSTED = "hosted"
+GITLAB_MODE_EXTERNAL = "external"
+EXTERNAL_GITLAB_URL_PATTERN = re.compile(
+    r"^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?"
+    r"(/[A-Za-z0-9._~/-]*)?$"
+)
 IPV4_PATTERN = re.compile(
     r"^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}"
     r"(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$"
@@ -81,8 +87,11 @@ RELOAD_LOGGED_KEYS = (
     "interval_days",
     "sync_timeout_seconds",
     "sync_poll_interval_seconds",
+    "gitlab_mode",
     "gitlab_host",
     "gitlab_https_port",
+    "gitlab_external_url",
+    "gitlab_ca_cert_path",
     "gitlab_project_name",
     "gitlab_default_branch",
 )
@@ -90,17 +99,36 @@ RELOAD_LOGGED_KEYS = (
 # Cadence secrets reported as updated, never by value
 RELOAD_LOGGED_SECRET_KEYS = (
     "gitlab_root_token",
+    "gitlab_api_token",
     "gitlab_project_id",
 )
 
 # Audit event type for cadence sync completion
 CADENCE_SYNC_COMPLETED = "CADENCE_SYNC_COMPLETED"
+CADENCE_STATE_SCHEMA_VERSION = 1
+CADENCE_STATE_FILENAME = "cadence_schedule.json"
+
+
+def _validate_project_name(project_name):
+    """Validate OMNIA_PROJECT_NAME is a single safe path segment."""
+    if (
+        not project_name
+        or project_name in ('.', '..')
+        or os.path.basename(project_name) != project_name
+        or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,254}', project_name)
+    ):
+        raise ValueError(
+            "OMNIA_PROJECT_NAME is not a valid single-segment name"
+        )
+    return project_name
 
 
 def _default_build_stream_config_path() -> Path:
     """Return the project-scoped BuildStream configuration path."""
     omnia_data_path = Path(os.getenv("OMNIA_DATA_PATH", "/opt/omnia"))
-    project_name = os.getenv("OMNIA_PROJECT_NAME", "project_default")
+    project_name = _validate_project_name(
+        os.getenv("OMNIA_PROJECT_NAME", "project_default")
+    )
     return (
         omnia_data_path
         / "build_stream"
@@ -119,7 +147,9 @@ def _cadence_log_dir(job_id: str) -> Path:
 def _repo_resync_status_path() -> Path:
     """Return the project-scoped Repo Manager resync result path."""
     omnia_data_path = Path(os.getenv("OMNIA_DATA_PATH", "/opt/omnia"))
-    project_name = os.getenv("OMNIA_PROJECT_NAME", "project_default")
+    project_name = _validate_project_name(
+        os.getenv("OMNIA_PROJECT_NAME", "project_default")
+    )
     return (
         omnia_data_path
         / "repo_manager"
@@ -195,8 +225,11 @@ def load_cadence_config(
         "sync_timeout_seconds": 3600,
         "sync_poll_interval_seconds": 10,
         # GitLab API configuration (loaded from build_stream_config.yml)
+        "gitlab_mode": GITLAB_MODE_HOSTED,
         "gitlab_host": "",
         "gitlab_https_port": 443,
+        "gitlab_external_url": "",
+        "gitlab_ca_cert_path": "",
         "gitlab_project_name": "omnia-catalog",
         "gitlab_default_branch": "main",
         # Fixed values (not configurable)
@@ -347,18 +380,46 @@ def _load_gitlab_config_fields(
     config: Dict[str, Any],
 ) -> None:
     """Validate and load GitLab settings using the input-schema contract."""
+    mode = data.get("gitlab_mode", GITLAB_MODE_HOSTED) or GITLAB_MODE_HOSTED
+    if mode not in (GITLAB_MODE_HOSTED, GITLAB_MODE_EXTERNAL):
+        raise ValueError("gitlab_mode must be 'hosted' or 'external'")
+    config["gitlab_mode"] = mode
+
     if "gitlab_host" in data:
         host = data["gitlab_host"]
         if not isinstance(host, str):
             raise ValueError("gitlab_host must be a string")
-        if data.get("enable_build_stream") is True and not IPV4_PATTERN.fullmatch(
-            host
+        if (
+            mode == GITLAB_MODE_HOSTED
+            and data.get("enable_build_stream") is True
+            and not IPV4_PATTERN.fullmatch(host)
         ):
             raise ValueError(
                 "gitlab_host must be a valid IPv4 address when BuildStream "
                 "is enabled"
             )
         config["gitlab_host"] = host
+
+    if mode == GITLAB_MODE_EXTERNAL:
+        url = data.get("gitlab_external_url", "")
+        if not isinstance(url, str):
+            raise ValueError("gitlab_external_url must be a string")
+        url = url.strip().rstrip("/")
+        if data.get("enable_build_stream") is True and not (
+            EXTERNAL_GITLAB_URL_PATTERN.fullmatch(url)
+        ):
+            raise ValueError(
+                "gitlab_external_url must be an HTTPS URL when gitlab_mode "
+                "is external"
+            )
+        config["gitlab_external_url"] = url
+
+        ca_path = data.get("gitlab_ca_cert_path", "")
+        if ca_path is None:
+            ca_path = ""
+        if not isinstance(ca_path, str):
+            raise ValueError("gitlab_ca_cert_path must be a string")
+        config["gitlab_ca_cert_path"] = ca_path.strip()
 
     if "gitlab_https_port" in data:
         port = data["gitlab_https_port"]
@@ -466,6 +527,13 @@ def _load_gitlab_credentials(
                 raise ValueError("gitlab_root_token must be a non-empty string")
             credential_updates["gitlab_root_token"] = token
 
+        # External mode stores the customer's personal access token here;
+        # the credential file template renders it as an empty string in
+        # hosted mode, which is not an error.
+        api_token = creds.get("gitlab_api_token")
+        if isinstance(api_token, str) and api_token.strip():
+            credential_updates["gitlab_api_token"] = api_token
+
         if "gitlab_project_id" in creds:
             project_id = creds["gitlab_project_id"]
             if isinstance(project_id, bool) or not isinstance(
@@ -482,7 +550,7 @@ def _load_gitlab_credentials(
         log_secure_info(
             "info",
             f"GitLab credentials loaded: "
-            f"token={'present' if config.get('gitlab_root_token') else 'missing'}, "
+            f"token={'present' if _gitlab_token_from(config) else 'missing'}, "
             f"project_id={'present' if config.get('gitlab_project_id') else 'missing'}"
         )
 
@@ -522,38 +590,6 @@ def is_pipeline_busy(processing_dir: Path) -> bool:
             "Failed to check processing directory for active pipelines"
         )
         return True  # Assume busy on error (safe default)
-
-
-def bump_catalog_version(catalog_path: Path) -> Optional[str]:
-    """Bump the version field in the cadence catalog file.
-
-    Increments the minor version (e.g., "1.0" -> "1.1", "1.5" -> "1.6").
-
-    Args:
-        catalog_path: Path to the cadence_catalog_rhel.json file.
-
-    Returns:
-        The new version string, or None on failure.
-    """
-    try:
-        original_content = catalog_path.read_text(encoding="utf-8")
-        new_version, catalog_content = _render_bumped_catalog(original_content)
-        if not _write_text_atomically(catalog_path, catalog_content):
-            return None
-
-        log_secure_info(
-            "info",
-            f"Cadence catalog version bumped to {new_version}"
-        )
-        return new_version
-
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        log_secure_info(
-            "error",
-            "Failed to bump cadence catalog version",
-            exc_info=True,
-        )
-        return None
 
 
 def _render_bumped_catalog(catalog_content: str) -> tuple[str, str]:
@@ -601,7 +637,7 @@ def _write_text_atomically(target_path: Path, content: str) -> bool:
     except OSError:
         log_secure_info(
             "error",
-            f"Failed to atomically replace catalog: {target_path}",
+            f"Failed to atomically replace file: {target_path}",
             exc_info=True,
         )
         if temporary_path is not None:
@@ -610,10 +646,83 @@ def _write_text_atomically(target_path: Path, content: str) -> bool:
             except OSError:
                 log_secure_info(
                     "warning",
-                    "Failed to remove temporary cadence catalog",
+                    "Failed to remove temporary cadence file",
                     exc_info=True,
                 )
         return False
+
+
+def _utc_now() -> datetime:
+    """Return the current timezone-aware UTC timestamp."""
+    return datetime.now(timezone.utc)
+
+
+def _format_utc_timestamp(value: datetime) -> str:
+    """Serialize a timezone-aware timestamp in UTC."""
+    if value.tzinfo is None:
+        raise ValueError("Cadence timestamps must be timezone-aware")
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc_timestamp(value: Any, field: str) -> datetime:
+    """Parse one persisted UTC timestamp."""
+    if not isinstance(value, str):
+        raise ValueError(f"Cadence state {field} must be a string")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError(f"Cadence state {field} must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def load_cadence_schedule(state_path: Path) -> Optional[Dict[str, Any]]:
+    """Load and validate persisted cadence schedule state."""
+    if not state_path.exists():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("Cadence state must be a JSON object")
+        if state.get("schema_version") != CADENCE_STATE_SCHEMA_VERSION:
+            raise ValueError("Unsupported cadence state schema version")
+        schedule = {
+            "schema_version": CADENCE_STATE_SCHEMA_VERSION,
+            "next_run_at": _parse_utc_timestamp(
+                state.get("next_run_at"), "next_run_at"
+            ),
+            "last_attempt_at": None,
+            "last_successful_at": None,
+            "last_outcome": state.get("last_outcome"),
+        }
+        for field in ("last_attempt_at", "last_successful_at"):
+            if state.get(field) is not None:
+                schedule[field] = _parse_utc_timestamp(state[field], field)
+        if schedule["last_outcome"] not in (None, "success", "failed"):
+            raise ValueError("Invalid cadence state last_outcome")
+        return schedule
+    except (OSError, ValueError, TypeError, OverflowError):
+        log_secure_info(
+            "warning",
+            f"Invalid cadence schedule state ignored: {state_path}",
+            exc_info=True,
+        )
+        return None
+
+
+def save_cadence_schedule(state_path: Path, state: Dict[str, Any]) -> bool:
+    """Persist cadence schedule state atomically."""
+    serialized = {
+        "schema_version": CADENCE_STATE_SCHEMA_VERSION,
+        "last_attempt_at": None,
+        "last_successful_at": None,
+        "next_run_at": _format_utc_timestamp(state["next_run_at"]),
+        "last_outcome": state.get("last_outcome"),
+    }
+    for field in ("last_attempt_at", "last_successful_at"):
+        if state.get(field) is not None:
+            serialized[field] = _format_utc_timestamp(state[field])
+    return _write_text_atomically(
+        state_path, json.dumps(serialized, indent=2) + "\n"
+    )
 
 
 def _validate_catalog_document(document: Any) -> bool:
@@ -627,6 +736,35 @@ def _validate_catalog_document(document: Any) -> bool:
     )
 
 
+def _gitlab_token_from(config: Dict[str, Any]) -> str:
+    """Return the GitLab API token that matches the configured GitLab mode."""
+    if config.get("gitlab_mode") == GITLAB_MODE_EXTERNAL:
+        return config.get("gitlab_api_token", "")
+    return config.get("gitlab_root_token", "")
+
+
+def _gitlab_url_from(config: Dict[str, Any]) -> str:
+    """Return the GitLab base URL that matches the configured GitLab mode."""
+    if config.get("gitlab_mode") == GITLAB_MODE_EXTERNAL:
+        return config.get("gitlab_external_url", "")
+    gitlab_host = config.get("gitlab_host", "")
+    gitlab_port = config.get("gitlab_https_port", 443)
+    return f"https://{gitlab_host}:{gitlab_port}" if gitlab_host else ""
+
+
+def _gitlab_tls_verify(config: Dict[str, Any]):
+    """Return the ``verify`` argument for requests calls to GitLab.
+
+    External GitLab is a customer-managed server: certificates are always
+    validated, against the configured CA bundle or the system trust store.
+    The hosted GitLab uses a certificate Omnia generates itself, so the
+    long-standing behavior (no validation) is kept for that mode only.
+    """
+    if config.get("gitlab_mode") != GITLAB_MODE_EXTERNAL:
+        return False
+    return config.get("gitlab_ca_cert_path") or True
+
+
 def fetch_cadence_catalog_from_gitlab(
     gitlab_url: str,
     gitlab_token: str,
@@ -634,8 +772,12 @@ def fetch_cadence_catalog_from_gitlab(
     catalog_filename: str,
     branch: str,
     catalog_path: Path,
+    verify: Any = False,
 ) -> bool:
-    """Fetch, validate, and atomically install the cadence catalog."""
+    """Fetch, validate, and atomically install the cadence catalog.
+
+    ``verify`` is passed to ``requests`` (``True``, ``False`` or a CA bundle path).
+    """
     encoded_project_id = quote(str(project_id), safe="")
     encoded_filename = quote(catalog_filename, safe="")
     api_url = (
@@ -649,7 +791,7 @@ def fetch_cadence_catalog_from_gitlab(
             api_url,
             headers=headers,
             params={"ref": branch},
-            verify=False,  # nosec B501 - Match existing internal GitLab TLS behavior
+            verify=verify,  # nosec B501 - False only for the hosted GitLab
             timeout=30,
         )
         if response.status_code != 200:
@@ -685,7 +827,7 @@ def fetch_cadence_catalog_from_gitlab(
             "Cadence catalog fetched from GitLab and installed atomically",
         )
         return True
-    except requests.RequestException:
+    except (requests.RequestException, OSError):
         log_secure_info(
             "warning",
             "GitLab cadence catalog fetch request failed; local catalog preserved",
@@ -702,6 +844,7 @@ def update_catalog_via_gitlab_api(
     catalog_content: str,
     new_version: str,
     branch: str = "main",
+    verify: Any = False,
 ) -> bool:
     """Update cadence catalog in GitLab via API.
 
@@ -713,6 +856,7 @@ def update_catalog_via_gitlab_api(
         catalog_content: New file content (JSON string)
         new_version: Version for commit message
         branch: Target branch (default: main)
+        verify: ``requests`` TLS verification (True, False or a CA bundle path)
 
     Returns:
         True if update succeeded, False otherwise.
@@ -746,7 +890,7 @@ def update_catalog_via_gitlab_api(
             api_url,
             headers=headers,
             json=payload,
-            verify=False,  # nosec B501 - Match existing TLS behavior in GitLab roles
+            verify=verify,  # nosec B501 - False only for the hosted GitLab
             timeout=30
         )
 
@@ -764,62 +908,11 @@ def update_catalog_via_gitlab_api(
             )
             return False
 
-    except requests.RequestException:
+    except (requests.RequestException, OSError):
         log_secure_info(
             "error",
             "GitLab API request failed",
             exc_info=True
-        )
-        return False
-
-
-def copy_cadence_catalog_to_default_path(
-    cadence_catalog_path: Path,
-    catalog_path: Path,
-) -> bool:
-    """Copy the cadence catalog to the configured CATALOG_FILE_PATH.
-
-    The repo_sync.yml playbook uses CATALOG_FILE_PATH to determine which
-    packages to sync. This function ensures the cadence catalog is available
-    at that path before triggering the sync.
-
-    Args:
-        cadence_catalog_path: Path to the cadence_catalog_rhel.json file.
-        catalog_path: Path selected by the CATALOG_FILE_PATH environment variable.
-
-    Returns:
-        True if copy succeeded, False otherwise.
-    """
-    try:
-        if not cadence_catalog_path.exists():
-            log_secure_info(
-                "error",
-                f"Cadence catalog not found: {cadence_catalog_path}"
-            )
-            return False
-
-        # Ensure target directory exists
-        catalog_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Copy cadence catalog to the configured path
-        with open(cadence_catalog_path, "r", encoding="utf-8") as src:
-            catalog_data = json.load(src)
-
-        with open(catalog_path, "w", encoding="utf-8") as dst:
-            json.dump(catalog_data, dst, indent=2)
-            dst.write("\n")
-
-        log_secure_info(
-            "info",
-            "Cadence catalog copied to CATALOG_FILE_PATH"
-        )
-        return True
-
-    except (OSError, json.JSONDecodeError):
-        log_secure_info(
-            "error",
-            "Failed to copy cadence catalog to CATALOG_FILE_PATH",
-            exc_info=True,
         )
         return False
 
@@ -855,7 +948,8 @@ def submit_repo_sync_request(
     request_path = requests_dir / request_filename
 
     try:
-        with open(request_path, "w", encoding="utf-8") as fh:
+        fd = os.open(request_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(request_data, fh, indent=2)
 
         log_secure_info(
@@ -1083,10 +1177,19 @@ class CadenceTimerThread(Thread):
         self.interval_days = DEFAULT_CADENCE_INTERVAL_DAYS
         self.interval_seconds = DEFAULT_CADENCE_INTERVAL_SECONDS
         self.gitlab_url = ""
+        self.gitlab_verify: Any = False
         self.gitlab_project_name = "omnia-catalog"
         self.gitlab_branch = "main"
         self.gitlab_token = ""
         self.gitlab_project_id = ""
+        omnia_data_path = os.getenv("OMNIA_DATA_PATH")
+        state_root = (
+            Path(omnia_data_path) / "build_stream" / "build_stream_root"
+            if omnia_data_path
+            else requests_dir.parent
+        )
+        self.state_path = state_root / "cadence" / CADENCE_STATE_FILENAME
+        self.schedule: Dict[str, Any] = {}
         self._apply_config(config)
 
     def _apply_config(self, config: Dict[str, Any]) -> None:
@@ -1099,11 +1202,8 @@ class CadenceTimerThread(Thread):
         self.interval_seconds = self.interval_days * SECONDS_PER_DAY
 
         # Load GitLab configuration from build_stream_config.yml
-        gitlab_host = config.get("gitlab_host", "")
-        gitlab_port = config.get("gitlab_https_port", 443)
-        self.gitlab_url = (
-            f"https://{gitlab_host}:{gitlab_port}" if gitlab_host else ""
-        )
+        self.gitlab_url = _gitlab_url_from(config)
+        self.gitlab_verify = _gitlab_tls_verify(config)
         self.gitlab_project_name = config.get(
             "gitlab_project_name", "omnia-catalog"
         )
@@ -1111,7 +1211,7 @@ class CadenceTimerThread(Thread):
 
         # GitLab token must be loaded from credentials file
         # For now, we'll make it optional and log a warning if missing
-        self.gitlab_token = config.get("gitlab_root_token", "")
+        self.gitlab_token = _gitlab_token_from(config)
         self.gitlab_project_id = config.get("gitlab_project_id", "")
 
         # Validate required GitLab configuration (warning only, not fatal)
@@ -1120,8 +1220,10 @@ class CadenceTimerThread(Thread):
                 "warning",
                 "GitLab configuration incomplete for cadence polling. "
                 "Catalog updates to GitLab will be skipped. "
-                "Configure gitlab_host, gitlab_root_token, and gitlab_project_id "
-                "in build_stream_config.yml or build_stream_credentials.yml"
+                "Configure gitlab_host (hosted) or gitlab_external_url "
+                "(external), the GitLab token (gitlab_root_token or "
+                "gitlab_api_token) and gitlab_project_id in "
+                "build_stream_config.yml or build_stream_credentials.yml"
             )
 
     def _reload_config(self) -> bool:
@@ -1138,7 +1240,7 @@ class CadenceTimerThread(Thread):
 
         # A temporarily unreadable credentials file must not erase credentials
         # already held by the running watcher.
-        for key in ("gitlab_root_token", "gitlab_project_id"):
+        for key in ("gitlab_root_token", "gitlab_api_token", "gitlab_project_id"):
             if not reloaded.get(key) and self.config.get(key):
                 reloaded[key] = self.config[key]
 
@@ -1213,6 +1315,50 @@ class CadenceTimerThread(Thread):
             self.catalog_filename,
             self.gitlab_branch,
             Path(catalog_file_path),
+            self.gitlab_verify,
+        )
+
+    def _load_or_initialize_schedule(self) -> None:
+        """Resume a persisted schedule or create the first UTC deadline."""
+        schedule = load_cadence_schedule(self.state_path)
+        if schedule is None:
+            now = _utc_now()
+            schedule = {
+                "schema_version": CADENCE_STATE_SCHEMA_VERSION,
+                "last_attempt_at": None,
+                "last_successful_at": None,
+                "next_run_at": now + timedelta(seconds=self.interval_seconds),
+                "last_outcome": None,
+            }
+            save_cadence_schedule(self.state_path, schedule)
+            log_secure_info(
+                "info",
+                "Created cadence schedule; next cycle at "
+                f"{_format_utc_timestamp(schedule['next_run_at'])}",
+            )
+        else:
+            log_secure_info(
+                "info",
+                "Resumed cadence schedule; next cycle at "
+                f"{_format_utc_timestamp(schedule['next_run_at'])}",
+            )
+        self.schedule = schedule
+
+    def _record_cycle(self, succeeded: bool) -> None:
+        """Record one attempt and schedule the next interval."""
+        now = _utc_now()
+        self.schedule["last_attempt_at"] = now
+        self.schedule["last_outcome"] = "success" if succeeded else "failed"
+        if succeeded:
+            self.schedule["last_successful_at"] = now
+        self.schedule["next_run_at"] = now + timedelta(
+            seconds=self.interval_seconds
+        )
+        save_cadence_schedule(self.state_path, self.schedule)
+        log_secure_info(
+            "info",
+            "Next cadence cycle scheduled for "
+            f"{_format_utc_timestamp(self.schedule['next_run_at'])}",
         )
 
     def run(self) -> None:
@@ -1228,14 +1374,17 @@ class CadenceTimerThread(Thread):
             f"catalog={self.catalog_filename}"
         )
 
+        self._load_or_initialize_schedule()
         while not self.stop_event.is_set():
             # Wait for interval OR manual trigger, whichever comes first.
             # interval_seconds is re-read on every iteration, so a value
             # reloaded during the previous cycle takes effect here without a
             # service restart. SIGUSR1 applies a new interval immediately.
-            triggered = self.trigger_event.wait(
-                timeout=self.interval_seconds
+            remaining = max(
+                0.0,
+                (self.schedule["next_run_at"] - _utc_now()).total_seconds(),
             )
+            triggered = self.trigger_event.wait(timeout=remaining)
             if self.stop_event.is_set():
                 log_secure_info(
                     "info",
@@ -1250,7 +1399,8 @@ class CadenceTimerThread(Thread):
                     "executing cycle immediately"
                 )
 
-            self._execute_cadence_cycle()
+            succeeded = self._execute_cadence_cycle()
+            self._record_cycle(succeeded)
 
         log_secure_info("info", "CadenceTimerThread stopped")
 
@@ -1271,8 +1421,8 @@ class CadenceTimerThread(Thread):
         )
         self.trigger_event.set()
 
-    def _execute_cadence_cycle(self) -> None:
-        """Execute one cadence polling cycle."""
+    def _execute_cadence_cycle(self) -> bool:
+        """Execute one cadence polling cycle and report complete success."""
         log_secure_info("info", "Cadence polling cycle started")
 
         # Step 1: Reload operator settings without restarting the service.
@@ -1282,7 +1432,7 @@ class CadenceTimerThread(Thread):
                 "info",
                 "Cadence polling is disabled; cycle skipped and timer remains active",
             )
-            return
+            return False
 
         # Step 2: Check if pipeline is busy (AC-009)
         if is_pipeline_busy(self.processing_dir):
@@ -1290,7 +1440,7 @@ class CadenceTimerThread(Thread):
                 "info",
                 "Cadence sync suppressed — build pipeline in progress"
             )
-            return
+            return False
 
         # Step 3: Fetch the operator-controlled catalog from GitLab. Fetch
         # failure is non-blocking and leaves the existing local catalog intact.
@@ -1299,7 +1449,7 @@ class CadenceTimerThread(Thread):
         # Step 4-5: Sync packages via repo_manager
         sync_result = self._sync_packages()
         if sync_result is None:
-            return
+            return False
 
         job_id = str(sync_result["job_id"])
         updates_detected = bool(sync_result["updates_detected"])
@@ -1316,7 +1466,7 @@ class CadenceTimerThread(Thread):
 
         # Always bump and trigger after successful exact-mirror reconciliation.
         # Package add/remove counts cannot detect version-only RPM updates.
-        self._bump_and_push(job_id)
+        return self._bump_and_push(job_id)
 
     def _sync_packages(self) -> Optional[Dict[str, Any]]:
         """Submit repo sync and wait for completion.
@@ -1442,6 +1592,7 @@ class CadenceTimerThread(Thread):
             catalog_content,
             new_version,
             self.gitlab_branch,
+            self.gitlab_verify,
         ):
             log_secure_info(
                 "error",

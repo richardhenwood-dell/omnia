@@ -58,6 +58,7 @@ from omnia_auto import (  # noqa: E402 - configure omnia_auto before consumers
     get_last_detail_fields,
     encrypt_test_credentials,
     build_report_name,
+    report_module_name,
     log,
     add_session_result,
     print_summary_table,
@@ -95,7 +96,8 @@ _FVT_SCENARIO_ORDER = {
 
 _FVT_SUITE_ORDER = {
     "precheck": {"": 0, "connectivity": 1},
-    "validate": {"": 0, "status": 1},
+    "validate": {"": 0, "status": 1, "contract": 2, "contract_cleanup": 3,
+                 "contract_orchestrator": 4},
     "prepare": {"": 0, "container": 1, "s3": 2},
     "build": {
         "": 0,
@@ -123,12 +125,6 @@ _TC_ID_MAP.update(
         "test_build_status": TEST_CASES["build_status_file"]["id"],
         "test_image_packages_x86_64": TEST_CASES["packages_x86_64"]["id"],
         "test_image_packages_aarch64": TEST_CASES["packages_aarch64"]["id"],
-        "test_registry_naming_image_builder_x86_64": TEST_CASES[
-            "registry_naming_ib_x86_64"
-        ]["id"],
-        "test_s3_naming_image_builder_x86_64": TEST_CASES[
-            "s3_naming_ib_x86_64"
-        ]["id"],
         "test_registry_naming_image_thrillhouse_x86_64": TEST_CASES[
             "registry_naming_th_x86_64"
         ]["id"],
@@ -197,6 +193,13 @@ def pytest_configure(config):
         "nft": "Non-functional tests (performance, idempotency)",
         "destructive": "Opt-in tests that remove deployed state",
         "security": "Security verification (permissions, credentials)",
+        "live_file": ("Needs the real repo_status.yml of a repo_manager run; skipped when "
+                      "absent unless REQUIRE_LIVE_REPO_STATUS=1"),
+        "phase1": ("External contract: run repo_manager on an external OIM, fetch its "
+                   "contract, build images on this OIM"),
+        "phase2": ("Phase 2 cleanup: clean external OIM and local staging"),
+        "phase3": ("Phase 3: run repo_manager + image_build_manager on external OIM, "
+                   "fetch both contracts for orchestrator"),
     }
         
     for name, desc in markers.items():
@@ -231,6 +234,45 @@ def _parse_marker_expression(expr):
 def _item_has_marker(item, marker_name):
     """Check if a test item has a specific marker."""
     return item.get_closest_marker(marker_name) is not None
+
+
+_CATALOG_REUSE_DIR = os.path.realpath(
+    os.path.join(_TEST_DIR, "fvt", "build", "catalog_reuse")
+)
+
+
+def _is_within(path, root):
+    """Return whether *path* equals or is below *root*."""
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _catalog_reuse_explicitly_selected(config):
+    """Return whether pytest was pointed at the catalog_reuse suite itself.
+
+    The runner passes fvt/build/catalog_reuse only for
+    ``build <command> --suite catalog_reuse``. The default lifecycle passes
+    fvt/build, which must not pull in the self-owned E2E suite.
+    """
+    invocation_params = getattr(config, "invocation_params", None)
+    invocation_dir = str(getattr(invocation_params, "dir", "") or os.getcwd())
+    for arg in getattr(config, "args", None) or []:
+        target = os.path.realpath(
+            os.path.join(invocation_dir, str(arg).split("::", 1)[0])
+        )
+        if _is_within(target, _CATALOG_REUSE_DIR):
+            return True
+    return False
+
+
+def _in_catalog_reuse_suite(item):
+    """Return whether a collected item belongs to the catalog_reuse suite."""
+    item_path = getattr(item, "path", None)
+    if item_path is None:
+        item_path = os.path.join(_TEST_DIR, item.nodeid.split("::", 1)[0])
+    return _is_within(os.path.realpath(str(item_path)), _CATALOG_REUSE_DIR)
 
 
 def pytest_collection_modifyitems(session, config, items):
@@ -280,6 +322,9 @@ def pytest_collection_modifyitems(session, config, items):
     # Destructive NFT cases are retained for explicit performance testing but
     # must never run as part of the default NFT suite.
     destructive_opt_in = "destructive" in markers
+    # The catalog_reuse E2E suite owns its own build lifecycle and runs only
+    # when selected explicitly with --suite catalog_reuse.
+    catalog_reuse_opt_in = _catalog_reuse_explicitly_selected(config)
     for item in items:
         node_parts = item.nodeid.replace("\\", "/").split("/")
         if (
@@ -292,6 +337,16 @@ def pytest_collection_modifyitems(session, config, items):
                     reason=(
                         "Destructive NFT cleanup is opt-in; rerun with "
                         "--marker destructive"
+                    )
+                )
+            )
+        if not catalog_reuse_opt_in and _in_catalog_reuse_suite(item):
+            item.add_marker(
+                pytest.mark.skip(
+                    reason=(
+                        "catalog_reuse E2E suite is opt-in; run "
+                        "'fvt_image_build_manager build test "
+                        "--suite catalog_reuse'"
                     )
                 )
             )
@@ -440,6 +495,7 @@ def pytest_sessionstart(session):
                 module_name = part
                 break
 
+    module_name = report_module_name("image_build_manager", module_name)
     configured_id = str(config.get("run_id") or "").strip()
     run_id = configured_id or datetime.now().strftime("%Y%m%d_%H%M%S")
     os.environ["RUN_ID"] = run_id
@@ -481,8 +537,27 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         except (OSError, IOError) as exc:
             log(f"Report save failed: {exc}", "WARN")
 
+    # Surface live-file test skips so a green run can't hide them
+    _report_live_file_skips(terminalreporter)
+
     # Print summary table (from omnia_auto)
     print_summary_table()
+
+
+def _report_live_file_skips(terminalreporter):
+    """Warn when contract tests skipped for lack of the live repo_status.yml."""
+    skipped = [rep.nodeid.rsplit("::", 1)[-1] for rep in terminalreporter.stats.get("skipped", [])
+               if "contract" in rep.nodeid and "repo_status" in str(getattr(rep, "longrepr", ""))]
+    if not skipped:
+        return
+    terminalreporter.section("live-file contract tests")
+    terminalreporter.write_line(
+        f"WARNING: {len(skipped)} live-file test(s) were SKIPPED (repo_status.yml not found).")
+    terminalreporter.write_line(
+        "A green report with skips does NOT confirm the external-source contract was "
+        "validated against a real output file. Set REQUIRE_LIVE_REPO_STATUS=1 to fail instead.")
+    for name in skipped:
+        terminalreporter.write_line(f"  - {name}")
 
 
 @pytest.hookimpl(tryfirst=True, hookwrapper=True)

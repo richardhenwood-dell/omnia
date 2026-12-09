@@ -15,6 +15,7 @@
 """Shared Kubernetes and Slurm context, selection, and skip contracts."""
 
 import re
+from typing import Any, Dict, List, Tuple
 
 from omnia_auto import load_test_credentials
 
@@ -25,6 +26,7 @@ from ..vars.pxeboot_vars import (
     SLURM_COMPILER_PREFIX,
     SLURM_COMPUTE_PREFIX,
     SLURM_CONTROL_PREFIX,
+    SLURM_JOB_READY_STATES,
     SLURM_PREFIXES,
     SLURM_SUBMISSION_PREFIXES,
 )
@@ -44,7 +46,7 @@ from ._pxeboot_helpers import (
 _GPU_GRES_RE = re.compile(r"(?:^|,)gpu(?::[^,:()]+)?:(\d+)(?:\(|,|$)")
 
 
-def kubernetes_context(host):
+def kubernetes_context(host) -> Tuple[Any, Any, Any, Any]:
     """Return runtime context, mapped Kubernetes rows, primary, and config."""
     context = load_context(host)
     rows = rows_matching(context, (KUBERNETES_PREFIX,))
@@ -57,7 +59,7 @@ def kubernetes_context(host):
     return context, rows, control, selected_kubernetes_config(context)
 
 
-def slurm_context(host):
+def slurm_context(host) -> Tuple[Any, Any, Any, Any]:
     """Return runtime context, mapped Slurm rows, controller, and config."""
     context = load_context(host)
     rows = rows_matching(context, SLURM_PREFIXES)
@@ -70,7 +72,7 @@ def slurm_context(host):
     return context, rows, control, selected_slurm_config(context)
 
 
-def slurm_shared_storage(context, slurm_config):
+def slurm_shared_storage(context, slurm_config) -> Dict[str, str]:
     """Resolve the configured common Slurm NFS storage entry."""
     storage_name = str(slurm_config.get("nfs_storage_name") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", storage_name):
@@ -104,7 +106,23 @@ def slurm_shared_storage(context, slurm_config):
     }
 
 
-def optional_skip(summary: str, reason: str = ""):
+def kafka_declared(context: Any) -> bool:
+    """Return True when storage_config declares at least one local_storage entry with purpose kafka."""
+    entries = context.get("storage_config", {}).get("local_storage", [])
+    if not isinstance(entries, list):
+        return False
+    return any(isinstance(e, dict) and e.get("purpose") == "kafka" for e in entries)
+
+
+def etcd_declared(context: Any) -> bool:
+    """Return True when storage_config declares at least one local_storage entry with purpose etcd."""
+    entries = context.get("storage_config", {}).get("local_storage", [])
+    if not isinstance(entries, list):
+        return False
+    return any(isinstance(e, dict) and e.get("purpose") == "etcd" for e in entries)
+
+
+def optional_skip(summary: str, reason: str = "") -> Dict[str, Any]:
     """Return the canonical successful skip result for an optional capability."""
     return runtime_result(
         True,
@@ -115,14 +133,14 @@ def optional_skip(summary: str, reason: str = ""):
     )
 
 
-def require_marker(summary: str, marker: str, reason: str):
+def require_marker(summary: str, marker: str, reason: str) -> Dict[str, Any] | None:
     """Return a skip result unless the caller received explicit authorization."""
     if marker_is_authorized(marker):
         return None
     return optional_skip(summary, reason)
 
 
-def slurm_compute_rows(rows):
+def slurm_compute_rows(rows) -> List[Any]:
     """Return mapped Slurm compute roles."""
     return [
         row
@@ -131,7 +149,7 @@ def slurm_compute_rows(rows):
     ]
 
 
-def slurm_gpu_rows(host, control, compute_rows):
+def slurm_gpu_rows(host, control, compute_rows) -> List[tuple[Any, str, int]]:
     """Return mapped compute rows where Slurm declares a GPU GRES."""
     scheduler = remote_command(host, control, PXEBOOT_COMMANDS["slurm_nodes"])
     if scheduler.rc != 0:
@@ -151,7 +169,7 @@ def slurm_gpu_rows(host, control, compute_rows):
     ]
 
 
-def slurm_submission_rows(rows):
+def slurm_submission_rows(rows) -> List[Any]:
     """Return mapped Slurm roles allowed to submit jobs."""
     return [
         row
@@ -181,7 +199,7 @@ def ldap_test_username() -> str:
     return username
 
 
-def require_functional(summary: str):
+def require_functional(summary: str) -> Dict[str, Any] | None:
     """Require explicit authorization before creating temporary workloads."""
     return require_marker(
         summary,
@@ -203,7 +221,7 @@ def _is_non_ofed_node(host, row):
     return result.rc != 0
 
 
-def ensure_source_mpi(host, rows):
+def ensure_source_mpi(host, rows) -> Tuple[bool, str]:
     """Install the source-compiled UCX/OpenMPI stack when needed.
 
     When compute nodes lack both DOCA MPI and source-compiled MPI, and at
@@ -294,3 +312,85 @@ def ensure_source_mpi(host, rows):
 
     _source_mpi_provisioned = True
     return True, ""
+
+
+def compute_not_ready_reason(readiness: dict) -> str:
+    """Return why a mapped compute node cannot run a targeted job soon ('' when it can).
+
+    A job pinned with --nodelist to a down, drained, unknown or unlisted node stays PENDING
+    (ReqNodeNotAvail), so such a node is reported instead of being submitted to.
+    """
+    states = {item.strip() for item in readiness["state"].split(",") if item.strip()}
+    availability = {item.strip() for item in readiness["availability"].split(",") if item.strip()}
+    if states <= set(SLURM_JOB_READY_STATES) and availability == {"up"}:
+        return ""
+    return f"state={readiness['state']}, availability={readiness['availability']}"
+
+
+def not_ready_computes(host, control, compute_rows) -> list:
+    """Return one line per mapped compute that Slurm cannot use now, with Slurm's reason.
+
+    The line names the node, its state and, when Slurm gives one, the reason ("Not responding").
+    An empty list means every node can take a targeted job.
+    """
+    problems = {}
+    for item in mapped_compute_readiness(host, control, compute_rows):
+        reason = compute_not_ready_reason(item)
+        if reason:
+            problems[item["row"]["HOSTNAME"]] = reason
+    if not problems:
+        return []
+    detail = {}
+    result = remote_command(
+        host, control, PXEBOOT_COMMANDS["slurm_node_reasons"] % ",".join(problems)
+    )
+    if result.rc == 0:
+        for line in result.stdout.splitlines():
+            name, _, text = line.partition("|")
+            text = re.sub(r"\s+", " ", text).strip()
+            if name.strip() and text and text.lower() != "none":
+                detail[name.strip().split(".", 1)[0]] = text
+    return [
+        f"{name} ({reason}" + (f", reason: {detail[name]}" if name in detail else "") + ")"
+        for name, reason in problems.items()
+    ]
+
+
+def mapped_compute_readiness(host, control, compute_rows):
+    """Return normalized scheduler readiness for every mapped compute."""
+    scheduler = remote_command(
+        host,
+        control,
+        PXEBOOT_COMMANDS["slurm_partitions"],
+    )
+    if scheduler.rc != 0:
+        raise RuntimeError("sinfo could not read mapped compute-node state")
+    node_states = {}
+    for line in scheduler.stdout.splitlines():
+        parts = [part.strip() for part in line.split("|", 3)]
+        if len(parts) != 4 or not parts[0]:
+            continue
+        node = parts[0].split(".", 1)[0]
+        # "*" (not responding) is kept: an "idle*" node cannot take a job, so it is not idle.
+        state = parts[2].lower().split("+", 1)[0].rstrip("~#$@!%^")
+        availability = parts[3].lower()
+        node_states.setdefault(node, []).append((state, availability))
+    readiness = []
+    for row in compute_rows:
+        states = node_states.get(row["HOSTNAME"], [])
+        idle = bool(states) and all(
+            state == "idle" and availability == "up" for state, availability in states
+        )
+        readiness.append(
+            {
+                "row": row,
+                "idle": idle,
+                "state": ", ".join(sorted({state for state, _availability in states}))
+                or "missing",
+                "availability": ", ".join(
+                    sorted({availability for _state, availability in states})
+                )
+                or "missing",
+            }
+        )
+    return readiness

@@ -23,6 +23,7 @@ Only module-specific constants remain here.
 """
 
 import os
+import shlex
 from typing import Dict, List
 
 # Module root: test/<domain>/ directory (where conftest.py lives)
@@ -30,8 +31,13 @@ MODULE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)
 )))
 
-# From vars/ -> library/ -> test/ -> repo root
-REPO_ROOT = os.path.dirname(MODULE_ROOT)
+
+# Parent of module root: test/
+TEST_ROOT = os.path.dirname(MODULE_ROOT)
+
+# Omnia monorepo root: omnia/
+MONOREPO_ROOT = os.path.dirname(TEST_ROOT)
+
 
 # Domain name used for remote path resolution
 DOMAIN_NAME = "discovery"
@@ -64,7 +70,7 @@ PLAYBOOK_TAGS: List[str] = [
 # =============================================================================
 # src/ paths — used when dataset is empty (default: use src/ directly)
 SRC_INPUT_DIR = os.path.join(
-    REPO_ROOT, "src", "discovery", "input",
+    MONOREPO_ROOT, "src", "discovery", "input",
 )
 
 # Shared path — derived from DISCOVERY_DATA_PATH env var when available;
@@ -129,34 +135,97 @@ SUPPORTED_ARCHITECTURES: List[str] = [
 #
 # Pattern regex: ^.+_rhel_\d+_\d+_(x86_64|aarch64)$
 import re
+
+PREDEFINED_ROLE_PREFIXES = (
+    "service_kube_",
+    "slurm_",
+    "login_node_",
+    "login_compiler_node_",
+    "os_",
+)
+FLEXIBLE_ROLE_PREFIX = "fg_"
+SUPPORTED_ARCHITECTURES = ("x86_64", "aarch64")
+
 FUNCTIONAL_GROUP_PATTERN = re.compile(
     r'^(.+)_rhel_(\d+)_(\d+)_(x86_64|aarch64)$'
+)
+
+FLEXIBLE_FUNCTIONAL_GROUP_PATTERN = re.compile(
+    r"^fg_(?P<label>[a-zA-Z0-9_-]+)_(?P<os>[a-z]+)_"
+    r"(?P<major>\d+)(?:_(?P<minor>\d+))*_(?P<arch>x86_64|aarch64)$"
+)
+
+PREDEFINED_FUNCTIONAL_GROUP_PATTERN = re.compile(
+    r"^(?P<prefix>service_kube_|slurm_|login_node_|login_compiler_node_|os_)"
+    r"(?P<rest>[a-zA-Z0-9_-]*)_(?P<os>rhel|rocky|ubuntu|sles)_"
+    r"(?P<major>\d+)(?:_(?P<minor>\d+))*_(?P<arch>x86_64|aarch64)$"
 )
 
 # Combined list for backward compatibility (empty - all groups must be dynamic now)
 SUPPORTED_FUNCTIONAL_GROUPS: List[str] = []
 
 
+def validate_mapping_functional_group(group_name: str) -> tuple[bool, str]:
+    """Validate functional group name and return truthful evidence on rejection.
+
+    Args:
+        group_name: Group name to validate.
+
+    Returns:
+        Tuple of (is_valid, rejection_reason).
+    """
+    if not group_name:
+        return False, "Functional group name is empty"
+
+    if group_name.startswith(FLEXIBLE_ROLE_PREFIX):
+        match = FLEXIBLE_FUNCTIONAL_GROUP_PATTERN.match(group_name)
+        if match:
+            return True, ""
+        arch_match = re.search(r"_([a-zA-Z0-9]+)$", group_name)
+        if arch_match:
+            arch = arch_match.group(1)
+            if arch not in SUPPORTED_ARCHITECTURES:
+                return (
+                    False,
+                    f"Unsupported architecture suffix '{arch}' in flexible group '{group_name}'; "
+                    f"must be one of {list(SUPPORTED_ARCHITECTURES)}",
+                )
+        return (
+            False,
+            f"Flexible group '{group_name}' is missing required platform suffix "
+            f"or has malformed identity; must match fg_<label>_<os>_<version>_(x86_64|aarch64)",
+        )
+
+    if any(group_name.startswith(p) for p in PREDEFINED_ROLE_PREFIXES):
+        if (
+            PREDEFINED_FUNCTIONAL_GROUP_PATTERN.match(group_name)
+            or FUNCTIONAL_GROUP_PATTERN.match(group_name)
+        ):
+            return True, ""
+        arch_match = re.search(r"_([a-zA-Z0-9]+)$", group_name)
+        if arch_match and arch_match.group(1) not in SUPPORTED_ARCHITECTURES:
+            return (
+                False,
+                f"Unsupported architecture suffix '{arch_match.group(1)}' "
+                f"in predefined group '{group_name}'",
+            )
+        return (
+            False,
+            f"Predefined group '{group_name}' is missing required OS or version suffix",
+        )
+
+    return (
+        False,
+        f"Group '{group_name}' is missing mandatory 'fg_' prefix for flexible functional groups",
+    )
+
+
 def is_supported_functional_group(group_name: str) -> bool:
     """Check if a functional group name is supported.
 
-    In Omnia 2.3, ALL functional groups MUST follow the pattern:
-        <any_prefix>_rhel_<major>_<minor>_<arch>
-
-    The prefix can be ANY string. The mandatory part is:
-        _rhel_<major>_<minor>_(x86_64|aarch64)
-
-    Valid examples:
-        slurm_control_node_rhel_10_2_x86_64   ✅
-        slurm_node_rhel_10_2_x86_64           ✅
-        os_rhel_10_2_x86_64                   ✅
-        sujal_rhel_10_0_x86_64                ✅
-        my_custom_group_rhel_9_4_aarch64      ✅
-
-    Invalid examples:
-        slurm_node_rocky_9_4_aarch64          ❌ (only rhel supported)
-        slurm_node_ubuntu_22_04_x86_64        ❌ (only rhel supported)
-        slurm_node_x86_64                     ❌ (missing _rhel_<version>_)
+    In Omnia 2.3, functional groups MUST follow:
+    - Predefined role: <predefined_prefix>_<os>_<major>_<minor>_<arch>
+    - Flexible role: fg_<label>_<os>_<version>_<arch>
 
     Args:
         group_name: Functional group name to validate.
@@ -164,14 +233,8 @@ def is_supported_functional_group(group_name: str) -> bool:
     Returns:
         True if the group is supported, False otherwise.
     """
-    if not group_name:
-        return False
-
-    # Pattern: <any_prefix>_rhel_<major>_<minor>_<arch>
-    if FUNCTIONAL_GROUP_PATTERN.match(group_name):
-        return True
-
-    return False
+    is_valid, _ = validate_mapping_functional_group(group_name)
+    return is_valid
 
 
 def parse_functional_group(group_name: str) -> Dict[str, str]:
@@ -196,9 +259,34 @@ def parse_functional_group(group_name: str) -> Dict[str, str]:
     if not group_name:
         return result
 
-    # Check pattern: <any_prefix>_rhel_<major>_<minor>_<arch>
+    # Check flexible group pattern: fg_<label>_<os>_<version>_<arch>
+    fg_match = FLEXIBLE_FUNCTIONAL_GROUP_PATTERN.match(group_name)
+    if fg_match:
+        result["prefix"] = f"fg_{fg_match.group('label')}"
+        result["os_type"] = fg_match.group("os")
+        result["os_major"] = fg_match.group("major")
+        result["os_minor"] = fg_match.group("minor") or "0"
+        result["arch"] = fg_match.group("arch")
+        result["is_valid"] = True
+        return result
+
+    # Check predefined pattern
+    pre_match = PREDEFINED_FUNCTIONAL_GROUP_PATTERN.match(group_name)
+    if pre_match:
+        result["prefix"] = f"{pre_match.group('prefix')}{pre_match.group('rest')}".rstrip("_")
+        result["os_type"] = pre_match.group("os")
+        result["os_major"] = pre_match.group("major")
+        result["os_minor"] = pre_match.group("minor") or "0"
+        result["arch"] = pre_match.group("arch")
+        result["is_valid"] = True
+        return result
+
+    # Check legacy/generic pattern
     match = FUNCTIONAL_GROUP_PATTERN.match(group_name)
-    if match:
+    if match and (
+        match.group(1).startswith("fg_")
+        or any(match.group(1).startswith(p) for p in PREDEFINED_ROLE_PREFIXES)
+    ):
         result["prefix"] = match.group(1)
         result["os_type"] = "rhel"
         result["os_major"] = match.group(2)
@@ -221,22 +309,74 @@ ORCHESTRATOR_REQUIRED_COLUMNS: List[str] = [
 
 # Optional columns that Orchestrator may use
 ORCHESTRATOR_OPTIONAL_COLUMNS: List[str] = [
-    "IB_IP",
+    "IB_IPV4",
+    "IB_IPV6",
     "IB_NIC_NAME",
     "PARENT_SERVICE_TAG",
     "MODEL",
     "ARCHITECTURE",
 ]
 
-# OME API configuration
+# Discovery mechanisms (discovery_mechanism in discovery_config.yml and
+# test_config.yml): "ome" is Dell OpenManage Enterprise, "omrs" is Dell
+# OpenManage Rack Scale, and "magellan" is direct iDRAC Redfish (no console).
+# Each entry names the discovery_config.yml key that holds the console IP
+# (empty for magellan), the discovery_credentials.yml keys that hold its
+# credentials, and the REST API prefix the console serves.
+DEFAULT_DISCOVERY_MECHANISM: str = "ome"
+DISCOVERY_MECHANISM_PROFILES: Dict[str, Dict[str, str]] = {
+    "ome": {
+        "label": "OME",
+        "ip_key": "ome_ip",
+        "username_key": "ome_username",
+        "password_key": "ome_password",
+        "api_prefix": "/api",
+    },
+    "omrs": {
+        "label": "OMRS",
+        "ip_key": "omrs_ip",
+        "username_key": "omrs_username",
+        "password_key": "omrs_password",
+        "api_prefix": "/api/v1",
+    },
+    "magellan": {
+        "label": "Magellan",
+        "ip_key": "",
+        "username_key": "bmc_username",
+        "password_key": "bmc_password",
+        "api_prefix": "",
+    },
+}
+
+# Console mechanisms — mechanisms that require a management console (OME/OMRS).
+# Magellan is NOT a console mechanism; it talks directly to iDRACs.
+CONSOLE_MECHANISMS: List[str] = ["ome", "omrs"]
+
+
+def is_console_mechanism(mechanism: str = "") -> bool:
+    """Return True if the mechanism uses a management console (OME/OMRS).
+
+    Args:
+        mechanism: Discovery mechanism name. Defaults to the configured value.
+
+    Returns:
+        True for ome/omrs, False for magellan.
+    """
+    if not mechanism:
+        mechanism = DEFAULT_DISCOVERY_MECHANISM
+    return mechanism in CONSOLE_MECHANISMS
+
+# OME / OMRS API configuration. Endpoints are relative to the REST API
+# prefix of the selected discovery mechanism.
 OME_API_TIMEOUT: int = 30
-OME_SESSION_ENDPOINT: str = "/api/SessionService/Sessions"
-OME_GROUPS_ENDPOINT: str = "/api/GroupService/Groups"
-OME_GROUP_DEVICES_ENDPOINT: str = "/api/GroupService/Groups({group_id})/Devices"
+OME_SESSION_ENDPOINT: str = "/SessionService/Sessions"
+OME_GROUPS_ENDPOINT: str = "/GroupService/Groups"
+OME_GROUP_DEVICES_ENDPOINT: str = "/GroupService/Groups({group_id})/Devices"
 
 # =============================================================================
 # Shell commands — all commands MUST be in this dict.
-# Use .format() with named placeholders to fill in runtime values.
+# Fill in runtime values with build_cmd(), which shell-quotes every value.
+# Placeholders must NOT be wrapped in quotes inside the templates.
 # =============================================================================
 CMDS: Dict[str, str] = {
     # --- Files ---
@@ -247,12 +387,12 @@ CMDS: Dict[str, str] = {
         "stat -c '%A %U:%G %s %n' {path} 2>/dev/null"
     ),
     "ls_files": "ls -1 {path} 2>/dev/null",
-    "find_csv": "find {path} -name '{pattern}' -type f 2>/dev/null",
+    "find_csv": "find {path} -name {pattern} -type f 2>/dev/null",
 
     # --- Ansible / Playbook ---
     "ansible_playbook": (
         "cd {workdir} && ansible-playbook {playbook}"
-        " -e '{extra_vars}' -v 2>&1"
+        " -e {extra_vars} -v 2>&1"
     ),
 
     # --- System ---
@@ -263,8 +403,8 @@ CMDS: Dict[str, str] = {
 
     # --- YAML validation ---
     "yaml_parse": (
-        "python3 -c \"import yaml; yaml.safe_load(open('{path}'))\""
-        " 2>&1"
+        "python3 -c \"import sys, yaml; yaml.safe_load(open(sys.argv[1]))\""
+        " {path} 2>&1"
     ),
 
     # --- CSV validation ---
@@ -284,3 +424,23 @@ CMDS: Dict[str, str] = {
     "git_remote_url": "git -C {path} remote get-url origin 2>/dev/null",
     "git_branch": "git -C {path} branch --show-current 2>/dev/null",
 }
+
+
+def build_cmd(name: str, **values: object) -> str:
+    """Build a shell command from CMDS with every value shell-quoted.
+
+    Args:
+        name: Key in CMDS.
+        **values: Placeholder values; each is converted with shlex.quote().
+
+    Returns:
+        The command string, safe against shell metacharacters in values.
+
+    Raises:
+        ValueError: If name is not a key in CMDS.
+    """
+    if name not in CMDS:
+        raise ValueError(f"Unknown command template: {name}")
+    return CMDS[name].format(
+        **{key: shlex.quote(str(val)) for key, val in values.items()}
+    )

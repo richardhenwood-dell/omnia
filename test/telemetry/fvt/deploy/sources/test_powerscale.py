@@ -159,6 +159,7 @@ def _format_metric_lines(metric_details):
 @pytest.mark.source
 @pytest.mark.sanity
 @pytest.mark.order(60)
+@pytest.mark.powerscale
 def test_powerscale_csm_deploy(host):
     """Verify CSM Metrics PowerScale deployment ready."""
     _skip_if_powerscale_disabled(host)
@@ -207,6 +208,7 @@ def test_powerscale_csm_deploy(host):
 @pytest.mark.source
 @pytest.mark.sanity
 @pytest.mark.order(61)
+@pytest.mark.powerscale
 def test_powerscale_otel_deploy(host):
     """Verify OTEL Collector deployment ready."""
     _skip_if_powerscale_disabled(host)
@@ -255,6 +257,7 @@ def test_powerscale_otel_deploy(host):
 @pytest.mark.source
 @pytest.mark.sanity
 @pytest.mark.order(62)
+@pytest.mark.powerscale
 def test_powerscale_secret_valid(host):
     """Verify isilon-creds secret exists and has valid structure."""
     _skip_if_powerscale_disabled(host)
@@ -318,6 +321,7 @@ def test_powerscale_secret_valid(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(63)
+@pytest.mark.powerscale
 def test_powerscale_metrics_in_vm(host):
     """Verify PowerScale metrics in VictoriaMetrics."""
     _skip_if_powerscale_disabled(host)
@@ -382,6 +386,7 @@ def test_powerscale_metrics_in_vm(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(64)
+@pytest.mark.powerscale
 def test_powerscale_syslog_config(host):
     """Verify PowerScale syslog forwarding configured.
 
@@ -509,6 +514,7 @@ def test_powerscale_syslog_config(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(65)
+@pytest.mark.powerscale
 def test_powerscale_logs_in_vl(host):
     """Verify PowerScale logs in VictoriaLogs."""
     _skip_if_powerscale_disabled(host)
@@ -555,19 +561,20 @@ def test_powerscale_logs_in_vl(host):
 
 
 # =========================================================================
-# TEL_FVT_DEPLOY_V036: Verify comprehensive PowerScale deployment
+# TEL_FVT_DEPLOY_V036: Verify PowerScale deployment restart
 # =========================================================================
 
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(66)
+@pytest.mark.powerscale
 def test_powerscale_comprehensive_deployment(host):
-    """Verify comprehensive PowerScale deployment."""
+    """Verify PowerScale deployment restart."""
     _skip_if_powerscale_disabled(host)
     tc = TC["powerscale_comprehensive_deployment"]
     tl = TestLogger(tc["title"], tc["id"])
 
-    tl.check("Verifying comprehensive PowerScale deployment")
+    tl.check("Verifying PowerScale deployment restart")
     result = verify_powerscale_deployment(host)
 
     if result["success"]:
@@ -593,6 +600,7 @@ def test_powerscale_comprehensive_deployment(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(67)
+@pytest.mark.powerscale
 def test_powerscale_feature_flags(host):
     """Verify PowerScale feature flags."""
     _skip_if_powerscale_disabled(host)
@@ -619,6 +627,7 @@ def test_powerscale_feature_flags(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(68)
+@pytest.mark.powerscale
 def test_powerscale_health_metrics(host):
     """Verify PowerScale health metrics."""
     _skip_if_powerscale_disabled(host)
@@ -662,6 +671,7 @@ def test_powerscale_health_metrics(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(69)
+@pytest.mark.powerscale
 def test_powerscale_tls_enforcement(host):
     """Verify PowerScale TLS enforcement."""
     _skip_if_powerscale_disabled(host)
@@ -694,6 +704,7 @@ def test_powerscale_tls_enforcement(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(70)
+@pytest.mark.powerscale
 def test_powerscale_label_compliance(host):
     """Verify PowerScale pod label compliance."""
     _skip_if_powerscale_disabled(host)
@@ -726,6 +737,7 @@ def test_powerscale_label_compliance(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(71)
+@pytest.mark.powerscale
 def test_powerscale_scrape_interval(host):
     """Verify PowerScale scrape interval."""
     _skip_if_powerscale_disabled(host)
@@ -758,6 +770,7 @@ def test_powerscale_scrape_interval(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(72)
+@pytest.mark.powerscale
 def test_powerscale_csi_auth_mode(host):
     """Verify PowerScale CSI authorization mode."""
     _skip_if_powerscale_disabled(host)
@@ -790,6 +803,7 @@ def test_powerscale_csi_auth_mode(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(73)
+@pytest.mark.powerscale
 def test_powerscale_deployment_mode(host):
     """Verify PowerScale deployment mode."""
     _skip_if_powerscale_disabled(host)
@@ -815,6 +829,8 @@ def test_powerscale_deployment_mode(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(74)
+@pytest.mark.powerscale
+@pytest.mark.sanity
 def test_csi_volume_exporter_deploy(host):
     """Verify CSI Volume Exporter deployment."""
     _skip_if_powerscale_disabled(host)
@@ -854,6 +870,7 @@ def test_csi_volume_exporter_deploy(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(75)
+@pytest.mark.powerscale
 def test_csi_volume_exporter_endpoint(host):
     """Verify CSI Volume Exporter metrics endpoint is accessible."""
     _skip_if_powerscale_disabled(host)
@@ -892,6 +909,7 @@ def test_csi_volume_exporter_endpoint(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(76)
+@pytest.mark.powerscale
 def test_csi_volume_exporter_metrics(host):
     """Verify CSI Volume Exporter metrics in VictoriaMetrics."""
     _skip_if_powerscale_disabled(host)
@@ -924,19 +942,21 @@ def test_csi_volume_exporter_metrics(host):
 
 
 # =========================================================================
-# TEL_FVT_DEPLOY_V048: Verify CSI Driver for PowerScale (isilon-controller) deployment
+# TEL_FVT_DEPLOY_V048: Verify PowerScale CSI driver restart check
 # =========================================================================
 
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(77)
+@pytest.mark.powerscale
+@pytest.mark.sanity
 def test_csi_driver_powerscale_deploy(host):
-    """Verify CSI Driver for PowerScale (isilon-controller) deployment."""
+    """Verify PowerScale CSI driver restart check."""
     _skip_if_powerscale_disabled(host)
     tc = TC["csi_driver_powerscale_deploy"]
     tl = TestLogger(tc["title"], tc["id"])
 
-    tl.check("Verifying CSI Driver for PowerScale (isilon-controller) deployment")
+    tl.check("Verifying PowerScale CSI driver restart check")
     result = verify_csi_driver_powerscale_deployment(host)
 
     # If driver is not deployed, skip this test
@@ -970,6 +990,8 @@ def test_csi_driver_powerscale_deploy(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(78)
+@pytest.mark.powerscale
+@pytest.mark.sanity
 def test_external_health_monitor_container(host):
     """Verify external-health-monitor-controller container is running in isilon-controller pod."""
     _skip_if_powerscale_disabled(host)
@@ -986,6 +1008,14 @@ def test_external_health_monitor_container(host):
             "CSI driver not deployed - health monitor verification skipped",
         )
         pytest.skip("CSI driver not deployed - health monitor verification skipped")
+
+    # If the health monitor sidecar is not deployed, skip (controller.healthMonitor.enabled is false)
+    if not result.get("health_monitor_deployed", True):
+        tl.skipped(
+            "health monitor not deployed",
+            "controller.healthMonitor.enabled is false - skipping",
+        )
+        pytest.skip("Health monitor container not present in isilon-controller pod")
 
     if result["success"]:
         tl.passed(
@@ -1010,6 +1040,7 @@ def test_external_health_monitor_container(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(79)
+@pytest.mark.powerscale
 def test_csi_exporter_skipped_without_health_monitor(host):
     """Verify CSI volume exporter deployment is skipped when health monitor is not available."""
     _skip_if_powerscale_disabled(host)
@@ -1051,6 +1082,7 @@ def test_csi_exporter_skipped_without_health_monitor(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(80)
+@pytest.mark.powerscale
 def test_health_monitor_warning_message(host):
     """Verify appropriate warning message is displayed when health monitor is missing."""
     _skip_if_powerscale_disabled(host)
@@ -1076,6 +1108,7 @@ def test_health_monitor_warning_message(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(81)
+@pytest.mark.powerscale
 def test_csm_otel_data_flow(host):
     """Verify CSM Metrics to OTEL Collector data flow."""
     _skip_if_powerscale_disabled(host)
@@ -1108,6 +1141,7 @@ def test_csm_otel_data_flow(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(82)
+@pytest.mark.powerscale
 def test_otel_vm_export(host):
     """Verify OTEL Collector to VictoriaMetrics export."""
     _skip_if_powerscale_disabled(host)
@@ -1140,6 +1174,7 @@ def test_otel_vm_export(host):
 @pytest.mark.source
 @pytest.mark.functional
 @pytest.mark.order(83)
+@pytest.mark.powerscale
 def test_cert_manager_tls_certs(host):
     """Verify cert-manager TLS certificate generation."""
     _skip_if_powerscale_disabled(host)
@@ -1172,6 +1207,7 @@ def test_cert_manager_tls_certs(host):
 @pytest.mark.source
 @pytest.mark.sanity
 @pytest.mark.order(84)
+@pytest.mark.powerscale
 def test_powerscale_disabled_state(host):
     """Verify disabled PowerScale metrics workloads and shared sink health."""
     if is_source_enabled(host, "powerscale"):

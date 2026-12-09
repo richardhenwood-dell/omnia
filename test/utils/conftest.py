@@ -45,6 +45,8 @@ omnia_auto.configure(
 
 # --- Common functions from omnia_auto ---
 from omnia_auto import (
+    build_report_name,
+    report_module_name,
     get_testinfra_host,
     is_local_execution,
     load_test_config,
@@ -107,6 +109,7 @@ def pytest_configure(config):
     )
     markers = {
         "order(n)": "Specify test execution order (lower first)",
+        "fvt": "Functional verification tests",
         "sanity": "Baseline verification (must-pass)",
         "functional": "Functional verification",
         "regression": "Regression tests",
@@ -118,6 +121,8 @@ def pytest_configure(config):
         "cleanup_backup_oim_logs": "OIM log backup cleanup tests",
         "slurm_config_util": "Slurm config backup/cleanup/rollback tests",
         "cleanup_slurm_config_backups": "Slurm config backup cleanup tests",
+        "oci_image_ingest": "OCI image ingest tests (registry automation)",
+        "nft": "Non-functional tests (performance, security, logging)",
         "destructive": "Deletes live state (e.g. the active Slurm config share). "
                         "Opt-in only: excluded unless explicitly selected via --marker destructive",
         "negative": "Negative/error-handling tests (verify proper failure behavior)",
@@ -277,7 +282,7 @@ def pytest_sessionstart(session):
         log(f"Install OS credential sync failed: {install_os_cred_result['error']}", "WARN")
 
     # Initialize test report
-    valid_scenarios = {"utils", "collect", "install_os", "precheck"}
+    valid_scenarios = {"utils", "collect", "install_os", "precheck", "oci_image_ingest"}
     module_name = "utils"
     test_paths = session.config.args if hasattr(session.config, 'args') else []
     for p in test_paths:
@@ -286,14 +291,17 @@ def pytest_sessionstart(session):
                 module_name = part
                 break
 
+    module_name = report_module_name("utils", module_name)
     configured_id = str(config.get("run_id") or "").strip()
     run_id = configured_id or datetime.now().strftime("%Y%m%d_%H%M%S")
     os.environ["RUN_ID"] = run_id
     base_name = str(config.get("report_name", "test_report"))
-    report_name = f"utils_{base_name}"
+    report_name = (build_report_name(base_name=base_name)
+                   if os.environ.get("CI_PIPELINE_ID") else f"utils_{base_name}")
+
     report = TestReport(
         module_name=module_name,
-        report_path=str(config.get("report_path", "/opt/omnia/reports")),
+        report_path=str(config.get("report_path", "/automation")),
         report_name=report_name,
         server_ip=str(config.get("oim_server_ip", "localhost")),
         run_id=run_id,
@@ -359,13 +367,16 @@ def pytest_runtest_makereport(item, call):
 
     report = get_current_report()
     if report:
-        report.add_result({
+        result_entry = {
             "test_name": item.name,
             "status": status,
             "duration": getattr(result, "duration", 0),
             "details": details,
             "error": str(result.longrepr) if result.failed else "",
-        })
+        }
+        if tc_id:
+            result_entry["tc_id"] = tc_id
+        report.add_result(result_entry)
 
 
 # =============================================================================

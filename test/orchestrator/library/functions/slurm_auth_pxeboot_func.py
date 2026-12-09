@@ -22,6 +22,7 @@ import shlex
 import socket
 import time
 from pathlib import Path
+from typing import Any, Dict
 
 import paramiko
 from omnia_auto import (
@@ -50,6 +51,8 @@ from ._pxeboot_helpers import (
 )
 from ._workload_helpers import ldap_identity_skip as _ldap_identity_skip
 from ._workload_helpers import ldap_test_username as _ldap_username
+from ._workload_helpers import compute_not_ready_reason
+from ._workload_helpers import mapped_compute_readiness as _mapped_compute_readiness
 from ._workload_helpers import optional_skip as _skip
 from ._workload_helpers import require_functional as _require_functional
 from ._workload_helpers import slurm_compute_rows as _compute_rows
@@ -693,7 +696,7 @@ def _check_slurm_role_ldap_authentication(
         return runtime_exception(summary, exc)
 
 
-def check_slurm_control_ldap_authentication(host):
+def check_slurm_control_ldap_authentication(host) -> Dict[str, Any]:
     """Verify a valid LDAP password on the Slurm control node."""
     return _check_slurm_role_ldap_authentication(
         host,
@@ -703,7 +706,7 @@ def check_slurm_control_ldap_authentication(host):
     )
 
 
-def check_slurm_control_ldap_invalid_password(host):
+def check_slurm_control_ldap_invalid_password(host) -> Dict[str, Any]:
     """Verify an invalid LDAP password is rejected on the control node."""
     return _check_slurm_role_ldap_authentication(
         host,
@@ -714,7 +717,7 @@ def check_slurm_control_ldap_invalid_password(host):
     )
 
 
-def check_slurm_login_ldap_authentication(host):
+def check_slurm_login_ldap_authentication(host) -> Dict[str, Any]:
     """Verify a valid LDAP password on every login node."""
     return _check_slurm_role_ldap_authentication(
         host,
@@ -724,7 +727,7 @@ def check_slurm_login_ldap_authentication(host):
     )
 
 
-def check_slurm_login_ldap_invalid_password(host):
+def check_slurm_login_ldap_invalid_password(host) -> Dict[str, Any]:
     """Verify an invalid LDAP password is rejected on every login node."""
     return _check_slurm_role_ldap_authentication(
         host,
@@ -735,7 +738,7 @@ def check_slurm_login_ldap_invalid_password(host):
     )
 
 
-def check_slurm_compiler_ldap_authentication(host):
+def check_slurm_compiler_ldap_authentication(host) -> Dict[str, Any]:
     """Verify a valid LDAP password on every login-compiler node."""
     return _check_slurm_role_ldap_authentication(
         host,
@@ -745,7 +748,7 @@ def check_slurm_compiler_ldap_authentication(host):
     )
 
 
-def check_slurm_compiler_ldap_invalid_password(host):
+def check_slurm_compiler_ldap_invalid_password(host) -> Dict[str, Any]:
     """Verify invalid LDAP passwords are rejected on login-compiler nodes."""
     return _check_slurm_role_ldap_authentication(
         host,
@@ -756,7 +759,7 @@ def check_slurm_compiler_ldap_invalid_password(host):
     )
 
 
-def check_slurm_pam_no_job_access(host):
+def check_slurm_pam_no_job_access(host) -> Dict[str, Any]:
     """Verify LDAP compute login is denied when the user has no running job."""
     summary = "Slurm PAM no-job access policy"
     try:
@@ -1148,7 +1151,7 @@ def _check_slurm_role_pam_job_access(
                 )
 
 
-def check_slurm_control_pam_job_access(host):
+def check_slurm_control_pam_job_access(host) -> Dict[str, Any]:
     """Verify the PAM active-job lifecycle for control-node submission."""
     return _check_slurm_role_pam_job_access(
         host,
@@ -1159,7 +1162,7 @@ def check_slurm_control_pam_job_access(host):
     )
 
 
-def check_slurm_login_pam_job_access(host):
+def check_slurm_login_pam_job_access(host) -> Dict[str, Any]:
     """Verify the PAM active-job lifecycle for every login node."""
     return _check_slurm_role_pam_job_access(
         host,
@@ -1170,7 +1173,7 @@ def check_slurm_login_pam_job_access(host):
     )
 
 
-def check_slurm_compiler_pam_job_access(host):
+def check_slurm_compiler_pam_job_access(host) -> Dict[str, Any]:
     """Verify the PAM active-job lifecycle for every login-compiler node."""
     return _check_slurm_role_pam_job_access(
         host,
@@ -1181,7 +1184,7 @@ def check_slurm_compiler_pam_job_access(host):
     )
 
 
-def check_slurm_invalid_ldap_identity(host):
+def check_slurm_invalid_ldap_identity(host) -> Dict[str, Any]:
     """Verify a generated non-existent identity is rejected on login roles."""
     summary = "Slurm invalid LDAP identity rejection"
     try:
@@ -1246,6 +1249,10 @@ def _check_slurm_role_ldap_jobs(
         if reason:
             return _skip(summary, reason)
         username = _ldap_username()
+        compute_readiness = {
+            item["row"]["HOSTNAME"]: item
+            for item in _mapped_compute_readiness(host, control, computes)
+        }
         workspace_info = _prepare_ldap_workspace(
             host,
             context,
@@ -1261,12 +1268,34 @@ def _check_slurm_role_ldap_jobs(
         for submit_row in submit_rows:
             target_results = []
             for compute_row in computes:
+                readiness = compute_readiness[compute_row["HOSTNAME"]]
+                not_ready = compute_not_ready_reason(readiness)
+                if not_ready:
+                    failures.append(
+                        f"{submit_row['HOSTNAME']}->{compute_row['HOSTNAME']}"
+                    )
+                    target_results.append(
+                        {
+                            "row": compute_row,
+                            "job_id": "not submitted",
+                            "submitted": False,
+                            "state": readiness["state"],
+                            "completed": False,
+                            "allocated_node": "not allocated",
+                            "allocated_ok": False,
+                            "stdout": "none",
+                            "output_ok": False,
+                            "stderr": f"compute node is not ready: {not_ready}",
+                            "stderr_ok": False,
+                            "success": False,
+                        }
+                    )
+                    continue
                 command = _ldap_sbatch_command(
                     username,
                     workspace,
                     "hostname -s",
                     target_node=compute_row["HOSTNAME"],
-                    wait=True,
                 )
                 result = remote_command(host, submit_row, command)
                 output_lines = [
@@ -1452,7 +1481,7 @@ def _check_slurm_role_ldap_jobs(
                 )
 
 
-def check_slurm_control_ldap_jobs(host):
+def check_slurm_control_ldap_jobs(host) -> Dict[str, Any]:
     """Submit an LDAP-owned job from the Slurm control node."""
     return _check_slurm_role_ldap_jobs(
         host,
@@ -1463,7 +1492,7 @@ def check_slurm_control_ldap_jobs(host):
     )
 
 
-def check_slurm_login_ldap_jobs(host):
+def check_slurm_login_ldap_jobs(host) -> Dict[str, Any]:
     """Submit an LDAP-owned job from every login node."""
     return _check_slurm_role_ldap_jobs(
         host,
@@ -1474,7 +1503,7 @@ def check_slurm_login_ldap_jobs(host):
     )
 
 
-def check_slurm_compiler_ldap_jobs(host):
+def check_slurm_compiler_ldap_jobs(host) -> Dict[str, Any]:
     """Submit an LDAP-owned job from every login-compiler node."""
     return _check_slurm_role_ldap_jobs(
         host,

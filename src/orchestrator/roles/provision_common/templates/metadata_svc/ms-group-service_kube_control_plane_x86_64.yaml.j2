@@ -21,18 +21,14 @@
       disable_root: false
 
       write_files:
-        - path: /usr/local/bin/etcd-disk-setup.sh
+{% if etcd_disk_entry is not none %}
+        - path: /usr/local/bin/local-disk-prep.sh
           owner: root:root
           permissions: '{{ file_mode_755 }}'
           content: |
-            {{ lookup('template', 'templates/k8s-scripts/etcd-disk-setup.sh.j2') | indent(12) }}
+            {{ lookup('template', 'templates/k8s-scripts/local-disk-prep.sh.j2') | indent(12) }}
 
-        - path: /usr/local/bin/etcd-fstab-update.sh
-          owner: root:root
-          permissions: '{{ file_mode_755 }}'
-          content: |
-            {{ lookup('template', 'templates/k8s-scripts/etcd-fstab-update.sh.j2') | indent(12) }}
-
+{% endif %}
         - path: /usr/local/bin/doca-install.sh
           owner: root:root
           permissions: '{{ file_mode_755 }}'
@@ -299,15 +295,13 @@
 {% endfor %}
         # K8s NFS mount entries
         - mkdir -p /tmp/crio-storage {{ k8s_client_mount_path }} /var/lib/etcd  /var/lib/kubelet /etc/kubernetes /var/log/pods /var/lib/packages
-{% if etcd_on_local_disk | default(false) %}
-        - /usr/local/bin/etcd-fstab-update.sh
-{% else %}
-        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/etcd      /var/lib/etcd        nfs noatime,nolock 0 0" >> /etc/fstab
+{% if etcd_disk_entry is none %}
+        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/etcd      /var/lib/etcd        nfs {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }} 0 0" >> /etc/fstab
 {% endif %}
-        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubelet   /var/lib/kubelet     nfs noatime,nolock 0 0" >> /etc/fstab
-        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubernetes   /etc/kubernetes      nfs noatime,nolock 0 0" >> /etc/fstab
-        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/pod-logs   /var/log/pods      nfs noatime,nolock 0 0" >> /etc/fstab
-        - echo "{{ k8s_nfs_server_path }}/packages   /var/lib/packages        nfs    noatime,nolock     0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubelet   /var/lib/kubelet     nfs {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }} 0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubernetes   /etc/kubernetes      nfs {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }} 0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/pod-logs   /var/log/pods      nfs {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }} 0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/packages   /var/lib/packages        nfs    {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }}     0 0" >> /etc/fstab
         - echo "tmpfs   /tmp/crio-storage   tmpfs   size={{ k8s_crio_storage_size }},noatime,nodev,nosuid   0 0" >> /etc/fstab
         - sudo swapoff -a
         - sudo sed -i '/ swap / s/^/#/' /etc/fstab
@@ -408,6 +402,15 @@
           rm -f "$tmpfile"
           trap - EXIT
         - mount -av
+{% if etcd_disk_entry is not none %}
+        - |
+          /usr/local/bin/local-disk-prep.sh --purpose etcd --entry {{ etcd_disk_entry.name | quote }} --node "{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}" \
+            --status-dir {{ k8s_client_mount_path }}/local_disk_mapping \
+            --map-file {{ k8s_client_mount_path }}/local_disk_mapping/disk-map.approved.json \
+            --disk-type {{ etcd_disk_entry.disk_type }} --disk-identity {{ etcd_disk_entry.disk_identity | default('serial') }} \
+            {{ etcd_model_arg }} --fs-type {{ etcd_disk_entry.fs_type }} --mount-point {{ etcd_disk_entry.mount_point | default('/var/lib/etcd') }} \
+            --mount-options {{ etcd_disk_entry.mount_options | quote }} || exit 1
+{% endif %}
         - cp {{ k8s_client_mount_path }}/pulp_webserver.crt /etc/pki/ca-trust/source/anchors
         - update-ca-trust extract
         - sed -i 's/^gpgcheck=1/gpgcheck=0/' /etc/dnf/dnf.conf
@@ -442,9 +445,6 @@
           if [ ! -f "$MARKER" ]; then
             # Join Kubernetes cluster
             echo "Initial boot - initializing and setting up service_kube_control_plane_x86_64"
-{% if etcd_on_local_disk | default(false) %}
-            /usr/local/bin/etcd-disk-setup.sh
-{% endif %}
             # Stop and reset any incomplete state left by an earlier PXE attempt.
             systemctl stop kubelet.service || true
             kubeadm reset --force --cri-socket=unix:///var/run/crio/crio.sock || true
@@ -494,9 +494,29 @@
               sleep 10
             done
             echo "kube-vip (${KUBE_VIP}) is reachable. Joining this service_kube_control_plane_x86_64 to the cluster now."
-            JOIN_CMD="$(cat "$JOIN_CMD_FILE") --node-name ${NODE_NAME} --apiserver-advertise-address ${NODE_NAME}"
-            echo "Executing: $JOIN_CMD"
-            eval $JOIN_CMD
+
+            # Validate file exists and is non-empty
+            if [ ! -s "$JOIN_CMD_FILE" ]; then
+              echo "ERROR: Join command file is missing or empty: $JOIN_CMD_FILE"
+              exit 1
+            fi
+
+            # Validate file contains exactly one line
+            if [ "$(grep -c '' "$JOIN_CMD_FILE")" -ne 1 ]; then
+              echo "ERROR: Join command file must contain exactly one line."
+              exit 1
+            fi
+
+            # Validate content matches expected kubeadm join format
+            JOIN_CMD_CONTENT=$(cat "$JOIN_CMD_FILE")
+            if ! echo "$JOIN_CMD_CONTENT" | grep -qE '^kubeadm join ([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5} --token [a-z0-9]{6}\.[a-z0-9]{16} --discovery-token-ca-cert-hash sha256:[a-f0-9]{64} --control-plane --certificate-key [a-f0-9]{64}$'; then
+              echo "ERROR: Join command file does not match expected kubeadm join format."
+              echo "Content: $JOIN_CMD_CONTENT"
+              exit 1
+            fi
+
+            echo "Executing join command from: $JOIN_CMD_FILE"
+            bash -c "$JOIN_CMD_CONTENT --node-name ${NODE_NAME} --apiserver-advertise-address ${NODE_NAME}"
             mkdir -p /root/.kube
             cp -f /etc/kubernetes/admin.conf /root/.kube/config
             chown root:root /root/.kube/config
@@ -625,9 +645,6 @@
             
             # CRI and kubelet already enabled above
             # You can log health status etc if you wish:
-{% if etcd_on_local_disk | default(false) %}
-            /usr/local/bin/etcd-fstab-update.sh
-{% endif %}
             mkdir -p /root/.kube
             cp -f /etc/kubernetes/admin.conf /root/.kube/config
             chown root:root /root/.kube/config

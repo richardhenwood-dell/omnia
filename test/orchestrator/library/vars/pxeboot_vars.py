@@ -24,11 +24,19 @@ PING_RETRY_DELAY_SECONDS = 5
 SSH_RETRIES = 3
 SSH_RETRY_DELAY_SECONDS = 10
 
-KUBERNETES_TEST_IMAGE_DEFAULT = "docker.io/library/busybox:1.36"
+KUBERNETES_TEST_IMAGE_DEFAULT = "docker.io/library/busybox:1.38"
 KUBERNETES_WAIT_TIMEOUT_SECONDS = 300
 RECOVERY_WAIT_TIMEOUT_SECONDS = 900
 RECOVERY_POLL_SECONDS = 15
 SLURM_JOB_TIMEOUT_SECONDS = 180
+# srun --immediate: a job that cannot get its nodes within this time fails instead of waiting
+# in the queue (a job pinned to a node that Slurm cannot use would wait for ever).
+SLURM_JOB_START_SECONDS = 60
+# Grace added to the Slurm time limit of a job before the shell `timeout` stops its srun.
+SLURM_JOB_KILL_GRACE_SECONDS = 30
+# Node states in which a targeted job can start or queue for a bounded time; a node in any
+# other state (down, drained, unknown, missing) would keep the job pending (ReqNodeNotAvail).
+SLURM_JOB_READY_STATES = ("idle", "mix", "mixed", "alloc", "allocated", "comp", "completing")
 SLURM_ACCOUNTING_TIMEOUT_SECONDS = 30
 SLURM_ACCOUNTING_POLL_SECONDS = 2
 SLURM_TEST_JOB_COMMAND = "hostname -s"
@@ -43,8 +51,8 @@ ETCD_RAFT_INDEX_DELTA_MAX = 100
 # endpoint reports healthy; five minutes covers a full snapshot transfer.
 ETCD_HEALTH_WAIT_TIMEOUT_SECONDS = 300
 ETCD_MEDIA_TYPES = ("ssd", "hdd", "nvme")
-ETCD_SETUP_LOG = "/var/log/etcd-disk-setup.log"
-ETCD_UPDATE_LOG = "/var/log/diskless-etcd-mount.log"
+ETCD_SETUP_LOG = "/var/log/local-disk-prep.log"
+ETCD_UPDATE_LOG = "/var/log/local-disk-prep.log"
 APPTAINER_IMAGE_DIRECTORY = "/hpc_tools/container_images"
 APPTAINER_SCRIPT_DIRECTORY = "/hpc_tools/scripts"
 APPTAINER_DOWNLOAD_SCRIPT = "/hpc_tools/scripts/download_container_image.sh"
@@ -327,6 +335,11 @@ PXEBOOT_COMMANDS: dict[str, str] = {
         "KUBECONFIG=/etc/kubernetes/admin.conf kubectl version -o json"
     ),
     "kubeadm_version": "kubeadm version -o short",
+    "kubeadm_token_list": "kubeadm token list",
+    "join_file_stat": "stat -c '%%a %%U %%G' %s",
+    "join_file_line_count": "wc -l < %s",
+    "join_file_content": "cat %s",
+    "join_refresh_script": "bash %s",
     "kubelet_version": "kubelet --version",
     "crio_version": "crio --version",
     "kubernetes_namespace_create": (
@@ -419,23 +432,22 @@ PXEBOOT_COMMANDS: dict[str, str] = {
     ),
     # One line per boot script log: <path>|<mtime or missing>|<DONE count>.
     "etcd_boot_scripts": (
-        "for log in /var/log/etcd-disk-setup.log /var/log/diskless-etcd-mount.log; "
+        "for log in /var/log/local-disk-prep.log; "
         "do if [ -s \"$log\" ]; then printf '%s|%s|%s\\n' \"$log\" "
         "\"$(stat -c %Y \"$log\")\" "
-        "\"$(tail -n 5 \"$log\" | grep -c '===== DONE =====')\"; "
+        "\"$(tail -n 5 \"$log\" | grep -c '===== DONE')\"; "
         "else printf '%s|missing|0\\n' \"$log\"; fi; done"
     ),
-    "etcd_setup_script": "test -x /usr/local/bin/etcd-disk-setup.sh",
-    "etcd_update_script": "test -x /usr/local/bin/etcd-fstab-update.sh",
+    "etcd_setup_script": "test -f /var/log/local-disk-prep.log",
+    "etcd_update_script": "test -f /var/log/local-disk-prep.log",
     "etcd_selection_log": (
-        "cat /var/log/etcd-disk-setup.log /var/log/diskless-etcd-mount.log "
-        "2>/dev/null || true"
+        "cat /var/log/local-disk-prep.log 2>/dev/null || true"
     ),
     "node_boot_time": 'date -d "$(uptime -s)" +%s',
     "node_boot_id": "cat /proc/sys/kernel/random/boot_id",
     "slurm_nodes": "scontrol show nodes --oneliner",
     "slurm_partitions": "sinfo --noheader --Node --format='%N|%P|%T|%a'",
-    "slurm_node_state": "sinfo --noheader --nodes=%s --format='%T'",
+    "slurm_node_state": "sinfo --noheader --nodes=%s --format='%%T'",
     "slurm_srun_node": (
         "timeout 60 srun --nodes=1 --ntasks=1 --nodelist=%s --immediate=30 "
         '/bin/sh -c \'printf "OMNIA_JOB_ID=%%s\\n" "$SLURM_JOB_ID"; '
@@ -493,7 +505,9 @@ PXEBOOT_COMMANDS: dict[str, str] = {
         "sinfo --noheader --nodes=%s --format='%%T' | head -1"
     ),
     "slurm_resume_node": "scontrol update NodeName=%s State=RESUME",
-    "slurm_cancel_job": "scancel %s",
+    "slurm_cancel_job": "timeout 30 scancel %s",
+    "slurm_cancel_job_name": "timeout 30 scancel --name=%s",
+    "slurm_node_reasons": "sinfo --noheader --Node --nodes=%s --format='%%N|%%E'",
     "slurm_sbatch": "sbatch --parsable --wait --wrap='hostname'",
     "slurm_job_accounting": (
         "sacct --noheader --parsable2 --jobs=%s --format=State | head -1"
@@ -532,10 +546,12 @@ PXEBOOT_COMMANDS: dict[str, str] = {
     "openmpi": _OPENMPI_DISCOVERY_COMMAND + '"$mpirun_path" --version',
     "slurm_mpi_plugins": "srun --mpi=list 2>&1",
     "ssh_remove_host_key": "ssh-keygen -R %s -f %s",
-    "openmpi_compile": ("srun --nodes=1 --ntasks=1 --nodelist=%s bash -lc %s"),
+    "openmpi_compile": (
+        "timeout %s srun --immediate=%s --nodes=1 --ntasks=1 --nodelist=%s bash -lc %s"
+    ),
     "openmpi_job": (
-        "srun --nodes=%s --ntasks=%s --ntasks-per-node=1 "
-        "--nodelist=%s --mpi=%s --export=%s %s"
+        "timeout %s srun --job-name=%s --immediate=%s --time=%s --nodes=%s --ntasks=%s "
+        "--ntasks-per-node=1 --nodelist=%s --mpi=%s --export=%s %s"
     ),
     "ucx": _UCX_DISCOVERY_COMMAND + '"$ucx_info_path" -v',
     "ucx_transports": (
@@ -666,10 +682,10 @@ PXEBOOT_COMMANDS: dict[str, str] = {
         "find %s -type f -exec sha256sum {} + 2>/dev/null | sort"
     ),
     "hpc_benchmarks_run_pull_script_bg": (
-        "nohup timeout %s %s %s >%s 2>&1 & echo $!"
+        "nohup bash -c 'timeout %s %s %s >%s 2>&1; echo $? >%s.exitcode' &>/dev/null & echo $!"
     ),
     "hpc_benchmarks_wait_pid": (
-        "tail --pid=%s -f /dev/null 2>/dev/null; wait %s 2>/dev/null; echo $?"
+        "tail --pid=%s -f /dev/null 2>/dev/null; cat %s.exitcode 2>/dev/null || echo 1"
     ),
     "coresmd_container_ps": (
         "podman ps --format '{{.Names}}|{{.Image}}|{{.Status}}' | "
@@ -795,6 +811,8 @@ PXEBOOT_COMMANDS: dict[str, str] = {
         "grep -v -E '\\.(pyc|pem|pub|crt|key)$' | head -20"
     ),
     "minimal_os_ldms_service_state": "systemctl is-active ldmsd",
+    # ── Additional cloud-init: compatibility / idempotency ─────────────
+    "aci_os_release": "grep -E '^(ID=|VERSION_ID=)' /etc/os-release",
     # ── DCGM / CUDA verification ──────────────────────────────────────
     "dcgm_nvidia_smi": "nvidia-smi --query-gpu=driver_version --format=csv,noheader",
     "dcgm_cuda_version": (
@@ -829,7 +847,50 @@ PXEBOOT_COMMANDS: dict[str, str] = {
         "test -S /var/run/nvidia-dcgm/nv-hostengine.sock && echo EXISTS || "
         "test -S /tmp/nv-hostengine.sock && echo EXISTS || echo MISSING"
     ),
+    # ── Kafka local disk — ER-ORCH-011 Story 3 ──────────────────────────────
+    # %s = nfs_k8s mount_point, %s = node IP
+    "kafka_disk_status": (
+        "cat %s/local_disk_mapping/status-%s.json 2>/dev/null"
+    ),
+    # %s = node IP as registered in Kubernetes
+    "kafka_node_label": (
+        "KUBECONFIG=/etc/kubernetes/admin.conf kubectl get node %s "
+        "-o jsonpath='{.metadata.labels.omnia\\.dell\\.com/kafka-storage}'"
+    ),
+    # %s = node IP; error log on the worker node itself
+    "kafka_error_log": (
+        "grep -m 1 'ERROR node=%s' /var/log/local-disk-prep.log 2>/dev/null || true"
+    ),
+    # ── TopoLVM / Kafka StorageClass — ER-ORCH-011 Story 4 ──────────────────
+    # Return all StorageClass objects as JSON (run on the control plane)
+    "topolvm_storageclasses": (
+        "KUBECONFIG=/etc/kubernetes/admin.conf kubectl get sc -o json"
+    ),
+    # Return all pods in the topolvm-system namespace as JSON
+    "topolvm_pods": (
+        "KUBECONFIG=/etc/kubernetes/admin.conf "
+        "kubectl get pods -n topolvm-system -o json"
+    ),
+    # Return the helm release status for topolvm in topolvm-system
+    "topolvm_helm_status": (
+        "KUBECONFIG=/etc/kubernetes/admin.conf "
+        "helm status topolvm -n topolvm-system -o json 2>/dev/null || echo '{}'"
+    ),
+    # Return topolvm capacity annotations on all nodes as JSON
+    "topolvm_node_capacity": (
+        "KUBECONFIG=/etc/kubernetes/admin.conf "
+        "kubectl get nodes -o json"
+    ),
 }
+
+# ── TopoLVM / Kafka StorageClass contract — ER-ORCH-011 Story 4 ──────────────
+# Values match roles/k8s_config/vars/main.yml and the HLD contract with Telemetry.
+TOPOLVM_NAMESPACE = "topolvm-system"
+TOPOLVM_PROVISIONER = "topolvm.io"
+TOPOLVM_KAFKA_STORAGECLASS = "omnia-kafka-local"
+TOPOLVM_KAFKA_FSTYPE = "ext4"
+TOPOLVM_CAPACITY_ANNOTATION_PREFIX = "capacity.topolvm.io/"
+KAFKA_STORAGE_LABEL_KEY = "omnia.dell.com/kafka-storage"
 
 KUBERNETES_REQUIRED_POD_PREFIXES: tuple[str, ...] = (
     "etcd-",

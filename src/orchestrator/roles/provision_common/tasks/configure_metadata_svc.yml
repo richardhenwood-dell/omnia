@@ -23,6 +23,7 @@
       - hostvars['localhost']['pulp_port'] is defined
       - hostvars['localhost']['cluster_os_type'] | default('') | length > 0
     fail_msg: "{{ repo_config_not_available_msg }}"
+  when: target_category | default('') != 'flexible'
 
 - name: Publish Slurm metadata context through the role interface
   ansible.builtin.include_role:
@@ -32,16 +33,19 @@
   vars:
     slurm_metadata_nodes_yaml: "{{ nodes_dir }}/nodes_{{ target_category }}.yaml"
     slurm_metadata_target_category: "{{ target_category }}"
+  when: target_category | default('') != 'flexible'
 
 - name: Load storage config for NFS paths
   ansible.builtin.include_vars:
     file: "{{ input_project_dir }}/storage_config.yml"
   failed_when: false
+  when: target_category | default('') != 'flexible'
 
 - name: Load omnia config for slurm_cluster settings
   ansible.builtin.include_vars:
     file: "{{ input_project_dir }}/omnia_config.yml"
   failed_when: false
+  when: target_category | default('') != 'flexible'
 
 - name: Resolve Slurm storage references for metadata configuration
   ansible.builtin.set_fact:
@@ -91,6 +95,20 @@
     metadata_svc_nfs_path_openldap: "{{ metadata_slurm_nfs_storage_matches[0].source }}/openldap"
     metadata_svc_slurm_nfs_path: "{{ metadata_slurm_nfs_storage_matches[0].source }}"
     client_mount_path: "{{ metadata_slurm_nfs_storage_matches[0].mount_point }}"
+    # A mount_params profile node_nfs_mnt_opts is appended to the Slurm default.
+    metadata_slurm_profile_node_nfs_mnt_opts: >-
+      {{ (mount_params | default({}, true)).get(
+           metadata_slurm_nfs_storage_matches[0].mount_params | default('', true), {}
+         ).node_nfs_mnt_opts | default('', true) }}
+  when: target_category | default('') == 'slurm'
+
+- name: Set Slurm per-node NFS mount options
+  ansible.builtin.set_fact:
+    slurm_nfs_mnt_opts: >-
+      {{ metadata_slurm_nfs_storage_matches[0].node_nfs_mnt_opts
+         | default((slurm_nfs_default_mnt_opts ~ ',' ~ metadata_slurm_profile_node_nfs_mnt_opts)
+                   if metadata_slurm_profile_node_nfs_mnt_opts | length > 0
+                   else slurm_nfs_default_mnt_opts, true) }}
   when: target_category | default('') == 'slurm'
 
 - name: Set default effective directories for slurm paths
@@ -130,17 +148,12 @@
       cn={{ hostvars['localhost']['openldap_db_username'] | default('admin') }},{{
       (hostvars['localhost']['domain_name'] | default('')).split('.')
       | select | map('regex_replace', '^', 'dc=') | join(',') }}
+  no_log: true
 
 # ---- K8s-specific variable setup for metadata-service templates ----
 # These variables are normally set by the k8s_config bolt-on, but the
 # metadata-service templates need them during provision_common which
 # runs before k8s_config.  Guard all tasks with target_category check.
-
-- name: Load high availability config for kube_vip
-  ansible.builtin.include_vars:
-    file: "{{ input_project_dir }}/high_availability_config.yml"
-  failed_when: false
-  when: target_category | default('') == 'kubernetes'
 
 - name: Load orchestrator_config for dns_enabled
   when:
@@ -154,7 +167,7 @@
 
     - name: Set dns_enabled fact
       ansible.builtin.set_fact:
-        dns_enabled: "{{ _orch_config_ms.dns_enabled | default(false) | bool }}"
+        dns_enabled: "{{ _orch_config_ms.dns_enabled | default(true) | bool }}"
 
 - name: Select deployed service Kubernetes configuration
   ansible.builtin.set_fact:
@@ -163,7 +176,7 @@
          | selectattr('deployment', 'defined')
          | selectattr('deployment', 'sameas', true)
          | first
-         | default(service_k8s_cluster | default([]) | first | default({})) }}
+         | default({}) }}
   when: target_category | default('') == 'kubernetes'
 
 - name: Read version-qualified K8s repository base URLs
@@ -184,15 +197,17 @@
     quiet: true
   when: target_category | default('') == 'kubernetes'
 
-- name: Set K8s facts from omnia_config and HA config
+- name: Set K8s facts from effective deployed cluster configuration
   ansible.builtin.set_fact:
-    kube_vip: "{{ service_k8s_cluster_ha[0].virtual_ip_address | default('') }}"
+    kube_vip: >-
+      {{ hostvars['localhost']['service_k8s_deployed_cluster']
+         .virtual_ip_address | default('') }}
     service_k8s_version: "{{ hostvars['localhost']['service_k8s_version'] }}"
     k8s_pod_network_cidr: "{{ metadata_service_k8s_cluster.k8s_pod_network_cidr }}"
     k8s_service_addresses: "{{ metadata_service_k8s_cluster.k8s_service_addresses }}"
     pod_external_ip_range: "{{ metadata_service_k8s_cluster.pod_external_ip_range }}"
     k8s_crio_storage_size: "{{ metadata_service_k8s_cluster.k8s_crio_storage_size }}"
-    etcd_on_local_disk: "{{ metadata_service_k8s_cluster.etcd_on_local_disk | default(false) }}"
+    k8s_bootstrap_token_ttl: "{{ metadata_service_k8s_cluster.k8s_bootstrap_token_ttl | default('2h') }}"
     admin_netmask_bits: "{{ hostvars['localhost']['admin_netmask_bits'] }}"
     pulp_mirror: "{{ hostvars['localhost']['admin_nic_ip'] }}:{{ hostvars['localhost']['pulp_port'] | default(2225) }}"
     pulp_server_ip: "{{ hostvars['localhost']['admin_nic_ip'] }}"
@@ -225,6 +240,25 @@
   ansible.builtin.set_fact:
     k8s_client_mount_path: "{{ metadata_k8s_storage_matches[0].mount_point }}"
     k8s_nfs_server_path: "{{ metadata_k8s_storage_matches[0].source }}"
+    # A mount_params profile node_nfs_mnt_opts is appended to the K8s default.
+    metadata_k8s_profile_node_nfs_mnt_opts: >-
+      {{ (mount_params | default({}, true)).get(
+           metadata_k8s_storage_matches[0].mount_params | default('', true), {}
+         ).node_nfs_mnt_opts | default('', true) }}
+  when: target_category | default('') == 'kubernetes'
+
+- name: Set K8s per-node NFS mount options
+  ansible.builtin.set_fact:
+    k8s_nfs_mnt_opts: >-
+      {{ metadata_k8s_storage_matches[0].node_nfs_mnt_opts
+         | default((k8s_nfs_default_mnt_opts ~ ',' ~ metadata_k8s_profile_node_nfs_mnt_opts)
+                   if metadata_k8s_profile_node_nfs_mnt_opts | length > 0
+                   else k8s_nfs_default_mnt_opts, true) }}
+    k8s_nfs_custom_mnt_opts: >-
+      {{ metadata_k8s_storage_matches[0].node_nfs_mnt_opts
+         | default((k8s_nfs_default_mnt_opts ~ ',' ~ metadata_k8s_profile_node_nfs_mnt_opts)
+                   if metadata_k8s_profile_node_nfs_mnt_opts | length > 0
+                   else '', true) }}
   when: target_category | default('') == 'kubernetes'
 
 - name: Load K8s packages JSON for template variables
@@ -338,6 +372,56 @@
   ansible.builtin.set_fact:
     functional_group_name: "{{ fg_name }}"
 
+- name: Default etcd_disk_entry to none
+  ansible.builtin.set_fact:
+    etcd_disk_entry: null
+    etcd_model_arg: ''
+  when: target_category | default('') == 'kubernetes'
+
+- name: Resolve local_storage etcd entry for this functional group
+  ansible.builtin.set_fact:
+    etcd_disk_entry: "{{ item }}"
+  loop: >-
+    {{ local_storage | default([])
+       | selectattr('purpose', 'equalto', 'etcd') | list }}
+  when:
+    - target_category | default('') == 'kubernetes'
+    - etcd_disk_entry is none
+    - functional_group_name is match('^(' ~ (item.functional_group_prefix | default([]) | join('|')) ~ ')')
+
+- name: Build etcd disk model argument for cloud-init template
+  ansible.builtin.set_fact:
+    etcd_model_arg: "{{ '--model ' ~ (etcd_disk_entry.model | quote) }}"
+  when:
+    - target_category | default('') == 'kubernetes'
+    - etcd_disk_entry is not none
+    - etcd_disk_entry.model is defined
+
+- name: Default kafka_disk_entry to none
+  ansible.builtin.set_fact:
+    kafka_disk_entry: null
+    kafka_model_arg: ''
+  when: target_category | default('') == 'kubernetes'
+
+- name: Resolve local_storage kafka entry for this functional group
+  ansible.builtin.set_fact:
+    kafka_disk_entry: "{{ item }}"
+  loop: >-
+    {{ local_storage | default([])
+       | selectattr('purpose', 'equalto', 'kafka') | list }}
+  when:
+    - target_category | default('') == 'kubernetes'
+    - kafka_disk_entry is none
+    - functional_group_name is match('^(' ~ (item.functional_group_prefix | default([]) | join('|')) ~ ')')
+
+- name: Build kafka disk model argument for cloud-init template
+  ansible.builtin.set_fact:
+    kafka_model_arg: "{{ '--model ' ~ (kafka_disk_entry.model | quote) }}"
+  when:
+    - target_category | default('') == 'kubernetes'
+    - kafka_disk_entry is not none
+    - kafka_disk_entry.model is defined
+
 # Strip only the catalog OS/version segment for template lookup. The rendered
 # destination and every OpenCHAMI identity continue to use the versioned FG.
 - name: Derive template base name from fg_name
@@ -355,7 +439,7 @@
           ~ _ms_template_base ~ '.yaml.j2']
          + ([ochami_template_dir
              ~ '/metadata_svc/ms-group-default_x86_64.yaml.j2']
-            if (target_category | default('')) == 'custom' else []) }}
+            if (target_category | default('')) in ['custom', 'flexible'] else []) }}
 
 - name: Load metadata-service group template - {{ fg_name }}
   block:
@@ -393,6 +477,7 @@
 - name: Parse FG group entries - {{ fg_name }}
   ansible.builtin.set_fact:
     ms_fg_group_entries: "{{ ms_fg_group_raw.content | b64decode | from_yaml }}"
+  no_log: true
 
 - name: Initialize metadata-service bodies for {{ fg_name }}
   ansible.builtin.set_fact:
@@ -450,3 +535,13 @@
     - >-
       ((_metadata_fg_reconcile.created | default([]))
        + (_metadata_fg_reconcile.updated | default([]))) | length > 0
+
+- name: Track hosts whose per-host metadata changed for {{ fg_name }}
+  ansible.builtin.set_fact:
+    omnia_metadata_changed_hostnames: >-
+      {{ ((omnia_metadata_changed_hostnames | default([]))
+          + (_metadata_fg_reconcile.inventory_updated | default({})
+             | dict2items | map(attribute='value') | flatten | list))
+         | unique | list }}
+  when:
+    - _metadata_fg_reconcile.inventory_updated | default({}) | length > 0

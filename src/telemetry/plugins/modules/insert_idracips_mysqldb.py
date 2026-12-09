@@ -25,6 +25,8 @@ import pymysql
 from ansible.module_utils.basic import AnsibleModule
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
+from kubernetes.client.rest import ApiException
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 DOCUMENTATION = r'''
 ---
@@ -197,10 +199,9 @@ def run_mysql_insert(
     Returns:
         dict: Result containing rc (bool) and result message
     """
-    pod_ip = resolve_pod_ip(namespace, pod)
-
     conn = None
     try:
+        pod_ip = resolve_pod_ip(namespace, pod)
         conn = pymysql.connect(
             host=pod_ip,
             port=container_port,
@@ -220,7 +221,7 @@ def run_mysql_insert(
             "rc": True,
             "result": f"Inserted IP {ip}"
         }
-    except (pymysql.err.OperationalError, pymysql.err.MySQLError) as e:
+    except (RuntimeError, ApiException, Urllib3HTTPError, pymysql.err.MySQLError) as e:
         return {
             "rc": False,
             "result": str(e)

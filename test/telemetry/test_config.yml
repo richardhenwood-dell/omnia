@@ -98,7 +98,7 @@ sync_telemetry_input: false
 #   true  - delete Kafka, VictoriaMetrics, VictoriaLogs PVCs during cleanup
 #   false - preserve sink PVCs (source PVCs are always deleted)
 # Default: false
-delete_sinks_volume: false
+delete_sinks_volume: true
 
 # cleanup_credentials:
 #   true  - remove telemetry_credentials.yml and its vault key
@@ -136,6 +136,19 @@ deploy_sinks_enabled: []
 # Which sinks to include when running cleanup_sinks tag.
 # Default: [] (all sinks)
 cleanup_sinks_enabled: []
+
+# =============================================================================
+# iDRAC TELEMETRY VERIFICATION
+# =============================================================================
+# BMC IP used by TEL_NFT_026 (iDRAC node delete/add). The IP must already be a
+# row in bmc_group_data.csv and registered in MySQL. The test deletes that row,
+# deploys and checks MySQL (delete-node scenario), then re-adds the same row,
+# deploys and checks MySQL (add-node scenario). The CSV is always restored.
+# Pick a BMC with no PARENT (MGMT) or whose PARENT has at least one other BMC,
+# so the iDRAC pod layout does not change.
+# Example: idrac_nft_bmc_ip: "192.0.2.61"
+# Default: "" (TEL_NFT_026 is skipped with a warning)
+idrac_nft_bmc_ip: ""
 
 # =============================================================================
 # EXTERNAL APPLIANCE SETTINGS
@@ -189,9 +202,9 @@ sfm_ssh_port: 22
 # =============================================================================
 # Directory where test reports (JSON + HTML) are saved.
 # Can be:
-#   - An absolute path: /opt/omnia/reports
+#   - An absolute path: /automation
 # No spaces allowed in the path.
-report_path: /opt/omnia/reports
+report_path: /automation
 
 # Base name for report files (without extension).
 # Generates: telemetry_test_report.json, telemetry_test_report.html

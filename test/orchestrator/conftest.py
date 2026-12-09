@@ -98,6 +98,7 @@ from omnia_auto import (
     TestReport,
     add_session_result,
     build_report_name,
+    report_module_name,
     encrypt_test_credentials,
     get_current_report,
     get_last_tc_id,
@@ -179,6 +180,7 @@ _TC_ID_MAP.update(
         ],
         "test_slurm_configless_mode": TEST_CASES["slurm_configless"]["id"],
         "test_slurm_cluster_recovery": TEST_CASES["slurm_recovery"]["id"],
+        "test_slurm_ordered_reboot": TEST_CASES["slurm_ordered_reboot"]["id"],
         "test_slurm_gpu_memory_stress": TEST_CASES["slurm_gpu_memory"]["id"],
         "test_slurm_compiler_node_jobs": TEST_CASES["slurm_compiler_jobs"]["id"],
         "test_openchami_removed": TEST_CASES["cleanup_openchami"]["id"],
@@ -245,6 +247,7 @@ def pytest_configure(config):
     config.addinivalue_line("filterwarnings", "ignore::pytest.PytestCollectionWarning")
     markers = {
         "order(n)": "Specify test execution order (lower first)",
+        "fvt": "Functional verification tests",
         "sanity": "Baseline verification (must-pass)",
         "buildstream": "BuildStream validation subset",
         "functional": "Functional verification",
@@ -283,6 +286,19 @@ def pytest_configure(config):
         "idempotency": "Repeated lifecycle execution checks",
         "security": "Credential, key, log, and vault protection checks",
         "lifecycle": "Clean-baseline and fresh-install lifecycle checks",
+        "ipoib": "IPoIB IPv4/IPv6 input and post-boot checks (ER-ORCH-005)",
+        "fault_injection": (
+            "IPoIB fault-injection and IB re-provision checks; run only when "
+            "--marker selects fault_injection"
+        ),
+        "reprovision": (
+            "Provision-rerun idempotency checks; run only when --marker selects reprovision"
+        ),
+        "local_storage": "Kafka and etcd local disk post-boot checks (ER-ORCH-011)",
+        "node_remove": "Kubernetes/Slurm node removal lifecycle checks",
+        "node_add": "Kubernetes/Slurm node re-addition lifecycle checks",
+        "token_renew": "Kubernetes bootstrap token renewal checks",
+        "topolvm": "TopoLVM install and Kafka StorageClass checks (ER-ORCH-011 Story 4)",
     }
     for name, desc in markers.items():
         config.addinivalue_line("markers", f"{name}: {desc}")
@@ -310,7 +326,7 @@ def _item_has_marker(item, marker_name):
     return item.get_closest_marker(marker_name) is not None
 
 
-OPT_IN_MARKERS = ("reboot", "node_lifecycle")
+OPT_IN_MARKERS = ("reboot", "node_lifecycle", "fault_injection", "reprovision")
 
 
 def _opt_in_markers(item):
@@ -339,8 +355,9 @@ def pytest_collection_modifyitems(session, config, items):
         }
     )
     # Without a marker expression every collected test runs except opt-in
-    # (reboot, node_lifecycle) cases, which are deselected. Deploy cases still
-    # run only in the exec phase, which creates the verified state.
+    # (reboot, node_lifecycle, fault_injection, reprovision) cases, which are
+    # deselected. Deploy cases still run only in the exec phase, which creates
+    # the verified state.
     if mode == "none":
         selected = []
         deselected = []
@@ -560,6 +577,7 @@ def pytest_sessionstart(session):
                 module_name = part
                 break
 
+    module_name = report_module_name("orchestrator", module_name)
     configured_id = str(config.get("run_id") or "").strip()
     run_id = configured_id or datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     os.environ["RUN_ID"] = run_id
@@ -567,7 +585,7 @@ def pytest_sessionstart(session):
     report_name = build_report_name(
         base_name=base_name,
     )
-    report_path = str(config.get("report_path", "/opt/omnia/reports"))
+    report_path = str(config.get("report_path", "/automation"))
     # Only override to local reports for unit tests, not for local FVT execution
     if os.environ.get("OMNIA_COMMAND_TYPE") == "ut":
         report_path = os.path.join(_TEST_DIR, "reports")
@@ -620,12 +638,38 @@ def pytest_runtest_makereport(item, call):
 
     doc = getattr(item.obj, "__doc__", "") or ""
     tc_id = _registered_test_case_id(item)
-    doc_id = re.match(
-        r"(ORCH_(?:FVT_[A-Z0-9_]+_[EV]\d{3}|NFT_\d{3}|UT_\d{3})" r"|TC_K8_\d{3})\s*:",
-        doc.strip(),
+    doc_id = re.search(
+        r"(ORCH_(?:FVT_[A-Z0-9_]+_[EV]\d{3}|NFT_\d{3}|UT_\d{3})"
+        r"|TC_K8_\d{3}|TC_FVT_[A-Za-z0-9_]+)",
+        doc,
     )
     if doc_id and not tc_id:
         tc_id = doc_id.group(1)
+
+    # Check parent class docstring
+    if not tc_id:
+        parent_obj = getattr(getattr(item, "parent", None), "obj", None)
+        parent_doc = getattr(parent_obj, "__doc__", "") or ""
+        class_id = re.search(
+            r"(ORCH_(?:FVT_[A-Z0-9_]+_[EV]\d{3}|NFT_\d{3}|UT_\d{3})"
+            r"|TC_K8_\d{3}|TC_FVT_[A-Za-z0-9_]+)",
+            parent_doc,
+        )
+        if class_id:
+            tc_id = class_id.group(1)
+
+    # Check module docstring
+    if not tc_id:
+        module_obj = getattr(item, "module", None)
+        module_doc = getattr(module_obj, "__doc__", "") or ""
+        mod_id = re.search(
+            r"(ORCH_(?:FVT_[A-Z0-9_]+_[EV]\d{3}|NFT_\d{3}|UT_\d{3})"
+            r"|TC_K8_\d{3}|TC_FVT_[A-Za-z0-9_]+)",
+            module_doc,
+        )
+        if mod_id:
+            tc_id = mod_id.group(1)
+
     if not tc_id:
         tc_id = get_last_tc_id()
 

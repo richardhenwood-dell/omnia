@@ -27,13 +27,20 @@ import yaml
 
 from ..messages import orchestrator_messages as msg
 from .network_spec_validator import record_error
-from .pxe_mapping_validator import read_mapping, resolve_mapping_path
+from .pxe_mapping_validator import (
+    CANONICAL_HEADERS,
+    LEGACY_HEADERS,
+    read_mapping,
+    resolve_mapping_path,
+)
 
 
 AddressRange = tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]
 StorageReference = tuple[str, str, str, str]
 FileStatuses = dict[str, bool]
 VAULT_HEADER = "$ANSIBLE_VAULT"
+NFS_TRANSFER_SIZE_OPTIONS = ("rsize", "wsize")
+NFS_MAX_TRANSFER_SIZE = 1048576
 
 
 def _mark_file_status(
@@ -77,7 +84,14 @@ def load_pxe_mapping_rows(input_project_dir: str) -> list[dict[str, str]]:
         return []
 
     try:
-        _, normalized_fields, numbered_rows = read_mapping(mapping_path)
+        raw_header, normalized_fields, numbered_rows = read_mapping(
+            mapping_path
+        )
+        if raw_header == list(LEGACY_HEADERS):
+            normalized_fields = list(CANONICAL_HEADERS)
+            numbered_rows = [
+                (n, vals + [""]) for n, vals in numbered_rows
+            ]
         return [
             dict(zip(normalized_fields, values))
             for _, values in numbered_rows
@@ -249,7 +263,7 @@ def _mapping_addresses(
     addresses: dict[str, set[str]] = {
         "ADMIN_IP": set(),
         "BMC_IP": set(),
-        "IB_IP": set(),
+        "IB_IPV4": set(),
     }
     for row in rows:
         for field in addresses:
@@ -962,6 +976,34 @@ def _validate_powerscale_values(
             )
 
 
+def _validate_powerscale_mount_options(
+    cluster_name: str,
+    mount_options: Any,
+    errors: list[str],
+    logger: Logger | None,
+) -> None:
+    """Validate rsize/wsize in csi_powerscale_mount_options."""
+    if not isinstance(mount_options, str):
+        return
+    for option in mount_options.split(","):
+        key, separator, value = option.strip().partition("=")
+        if key not in NFS_TRANSFER_SIZE_OPTIONS:
+            continue
+        value = value.strip()
+        if (
+            not separator
+            or not value.isdigit()
+            or not 0 < int(value) < NFS_MAX_TRANSFER_SIZE
+        ):
+            record_error(
+                errors,
+                logger,
+                msg.omnia_powerscale_csi_transfer_size_msg(
+                    cluster_name, key, value, NFS_MAX_TRANSFER_SIZE
+                ),
+            )
+
+
 def _validate_powerscale_csi(
     clusters: list[dict[str, Any]],
     input_project_dir: str,
@@ -982,6 +1024,12 @@ def _validate_powerscale_csi(
                 msg.omnia_powerscale_csi_not_deployed_msg(cluster_name),
             )
             continue
+        _validate_powerscale_mount_options(
+            cluster_name,
+            cluster.get("csi_powerscale_mount_options"),
+            errors,
+            logger,
+        )
         configured_files = (
             (
                 "secret",
@@ -1068,6 +1116,20 @@ def _validate_kubernetes(
     _validate_k8s_networks(
         deployed_clusters, input_project_dir, mapping_rows, errors, logger
     )
+    # Imported here rather than at module scope: k8s_ha_validator imports
+    # helpers from this module, so a top-level import would be circular.
+    # pylint: disable-next=import-outside-toplevel
+    from .k8s_ha_validator import validate_deployed_cluster_ha
+
+    # Only run HA validation on clusters that have enable_k8s_ha configured;
+    # legacy configs without the field are skipped to preserve backward compat.
+    for deployed_cluster in deployed_clusters:
+        if deployed_cluster.get("enable_k8s_ha") is not None:
+            errors.extend(
+                validate_deployed_cluster_ha(
+                    deployed_cluster, input_project_dir, logger
+                )
+            )
     _validate_storage(
         "service_k8s_cluster",
         deployed_clusters,

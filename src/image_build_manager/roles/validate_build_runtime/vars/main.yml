@@ -16,7 +16,7 @@
 
 # Fixed S3 bucket names — NOT user-modifiable
 s3_boot_images_bucket: "boot-images"
-s3_efi_images_bucket: "efi-images"
+s3_efi_bucket: "efi"
 
 # Validation error messages
 
@@ -28,7 +28,7 @@ validate_s3_provider_fail_msg: >
 
 validate_s3_bucket_fail_msg: >
   S3 bucket name is invalid. NOTE: bucket names are FIXED constants
-  (boot-images and efi-images) and cannot be changed by the user.
+  (boot-images and efi) and cannot be changed by the user.
 
 validate_fg_config_fail_msg: >
   No functional groups found for the target architecture.
@@ -45,6 +45,22 @@ aarch64_unreachable_fail_msg: >-
   Cannot reach aarch64 build host at {{ aarch64_inventory_host_ip }}.
   Verify the IP is correct and the host is powered on and network-reachable.
   Ping stderr: {{ _aarch64_ping.stderr | default('no output') }}
+
+powerscale_validation_fail_msg: >-
+  PowerScale S3 endpoint validation failed.
+  When s3_configurations.provider is 'powerscale', the following must be set:
+    - s3_configurations.endpoint_url (non-empty PowerScale S3 endpoint URL)
+    - s3_access_id (S3 access key)
+    - s3_secret_key (S3 secret key)
+  Please check {{ input_project_dir | default('input') }}/image_build_config.yml
+  and {{ input_project_dir | default('input') }}/image_build_credentials.yml.
+
+powerscale_unreachable_msg: >-
+  PowerScale S3 endpoint at {{ s3_configurations.endpoint_url | default('(not set)') }}
+  is unreachable. Verify the endpoint URL is correct and the PowerScale
+  storage system is powered on and network-reachable.
+  HTTP status: {{ ps_endpoint_check.status | default('no response') }}.
+  Error: {{ ps_endpoint_check.msg | default('no details') }}
 
 validate_repo_status_fail_msg: >
   repo_status.yml pre-check failed. overall_status is not 'synced'.

@@ -19,6 +19,8 @@ Common utilities come from the omnia_auto package.
 Module-specific functions remain here.
 """
 
+from typing import Any, Dict
+
 # --- Common (from omnia_auto package) ---
 from omnia_auto import (
     Colors,
@@ -64,9 +66,33 @@ from .discovery_func import (
     check_log_files_preserved,
     # PXE Mapping Validation (V007-V009, V014)
     check_functional_groups_supported,
+    check_flexible_group_mapping,
     check_ip_correlation,
     check_parent_service_tag,
     check_pxe_mapping_orchestrator_contract,
+    # IB Validation (V016-V021)
+    check_ib_conditional_population,
+    check_ib_ipv4_format,
+    check_ib_ipv6_format,
+    check_ib_ip_uniqueness,
+    check_pxe_mapping_all_columns,
+    check_bmc_mac_populated,
+    # XNAME and Status Validation (V022-V024)
+    check_xname_column_present,
+    check_xname_values_unique,
+    check_discovery_status_mechanism,
+    # Magellan Validation (V025-V036)
+    check_magellan_admin_inventory_validated,
+    check_magellan_admin_inventory_carryforward,
+    check_magellan_inventory_expansion_ips,
+    check_magellan_inventory_expansion_slots,
+    check_magellan_redfish_config_loaded,
+    check_magellan_idrac_collection_service_tags,
+    check_magellan_idrac_collection_mac_addresses,
+    check_magellan_credential_no_leak,
+    check_magellan_credential_re_encrypted,
+    check_magellan_group_from_inventory,
+    check_magellan_xname_location_based,
 )
 
 # --- OME Integration (V010-V013) ---
@@ -77,6 +103,7 @@ from .ome_func import (
     check_ib_nic_name_validation,
     clear_ome_cache,
     close_ome_session,
+    get_discovery_mechanism,
 )
 
 # --- Validation ---
@@ -87,7 +114,7 @@ from .validation_func import (
 )
 
 
-def run_playbook(extra_vars=None, **kwargs):
+def run_playbook(extra_vars=None, **kwargs) -> Dict[str, Any]:
     """Wrapper that injects module-specific playbook and workdir."""
     return _run_playbook(
         playbook=kwargs.pop("playbook", PLAYBOOK_ENTRY_POINT),

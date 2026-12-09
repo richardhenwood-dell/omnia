@@ -20,6 +20,13 @@
   changed_when: false
   failed_when: false
 
+- name: PowerScale | Discover cert-manager API resources
+  ansible.builtin.command: >
+    kubectl api-resources --namespaced=true --api-group=cert-manager.io --output=name
+  register: _powerscale_cert_manager_api_resources
+  changed_when: false
+  failed_when: false
+
 - name: PowerScale | Check for Helm release
   ansible.builtin.command:
     argv:
@@ -88,6 +95,7 @@
   register: _powerscale_named_delete
   when:
     - item.type != 'vmservicescrape'
+    - item.type not in ['certificate.cert-manager.io', 'issuer.cert-manager.io']
   changed_when: _powerscale_named_delete.rc == 0
   failed_when: false
 
@@ -100,10 +108,31 @@
     label: "{{ item.type }}/{{ item.name }}"
   register: _powerscale_crd_delete
   when:
-    - item.type == 'vmservicescrape'
-    - _powerscale_victoria_api_resources.stdout_lines is defined
-    - "'vmservicescrapes.operator.victoriametrics.com' in _powerscale_victoria_api_resources.stdout_lines"
+    - >-
+      (item.type == 'vmservicescrape'
+       and _powerscale_victoria_api_resources.stdout_lines is defined
+       and 'vmservicescrapes.operator.victoriametrics.com' in _powerscale_victoria_api_resources.stdout_lines)
+      or
+      (item.type == 'certificate.cert-manager.io'
+       and _powerscale_cert_manager_api_resources.stdout_lines is defined
+       and 'certificates.cert-manager.io' in _powerscale_cert_manager_api_resources.stdout_lines)
+      or
+      (item.type == 'issuer.cert-manager.io'
+       and _powerscale_cert_manager_api_resources.stdout_lines is defined
+       and 'issuers.cert-manager.io' in _powerscale_cert_manager_api_resources.stdout_lines)
   changed_when: _powerscale_crd_delete.rc == 0
+  failed_when: false
+
+- name: PowerScale | Clean up orphaned cert-manager readiness hook resources  # noqa: risky-shell-pipe
+  ansible.builtin.shell: |
+    kubectl delete job cert-manager-readiness-check -n {{ telemetry_namespace | quote }} --ignore-not-found=true 2>/dev/null
+    kubectl delete sa cert-manager-readiness-check -n {{ telemetry_namespace | quote }} --ignore-not-found=true 2>/dev/null
+    kubectl delete role cert-manager-readiness-check -n {{ telemetry_namespace | quote }} --ignore-not-found=true 2>/dev/null
+    kubectl delete rolebinding cert-manager-readiness-check -n {{ telemetry_namespace | quote }} --ignore-not-found=true 2>/dev/null
+    kubectl delete clusterrole cert-manager-readiness-check-karavi-observability --ignore-not-found=true 2>/dev/null
+    kubectl delete clusterrolebinding cert-manager-readiness-check-karavi-observability --ignore-not-found=true 2>/dev/null
+    exit 0
+  changed_when: false
   failed_when: false
 
 - name: PowerScale | Delete cert-manager resources

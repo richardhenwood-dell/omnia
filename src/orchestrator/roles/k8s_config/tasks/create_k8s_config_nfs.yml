@@ -18,9 +18,6 @@
 - name: Include storage vars
   ansible.builtin.include_vars: "{{ input_project_dir }}/storage_config.yml"
 
-- name: Include include_high_availability_config vars
-  ansible.builtin.include_vars: "{{ ha_config_file }}"
-
 - name: Identify deployed service Kubernetes configuration
   ansible.builtin.set_fact:
     deployed_service_k8s_cluster_matches: >-
@@ -33,7 +30,7 @@
   ansible.builtin.set_fact:
     deployed_service_k8s_cluster: >-
       {{ deployed_service_k8s_cluster_matches | first
-         | default(service_k8s_cluster | default([]) | first | default({})) }}
+         | default({}) }}
 
 - name: Set facts for service_k8s
   ansible.builtin.set_fact:
@@ -44,7 +41,6 @@
     k8s_pod_network_cidr: "{{ deployed_service_k8s_cluster.k8s_pod_network_cidr }}"
     nfs_storage_name: "{{ deployed_service_k8s_cluster.nfs_storage_name }}"
     k8s_crio_storage_size: "{{ deployed_service_k8s_cluster.k8s_crio_storage_size }}"
-    etcd_on_local_disk: "{{ deployed_service_k8s_cluster.etcd_on_local_disk | default(false) }}"
 
 - name: Validate enabled PowerScale CSI inputs
   when: hostvars['localhost'].get('enable_powerscale_csi', false) | bool
@@ -64,6 +60,10 @@
         csi_powerscale_driver_values_file_path: >-
           {{ deployed_service_k8s_cluster.get(
              'csi_powerscale_driver_values_file_path', '') }}
+        csi_powerscale_mount_options: >-
+          {{ deployed_service_k8s_cluster.get('csi_powerscale_mount_options',
+               csi_powerscale_default_mount_options).split(',')
+             | select | list }}
 
     - name: Validate PowerScale CSI input paths
       ansible.builtin.assert:
@@ -136,6 +136,7 @@
   community.general.read_csv:
     path: "{{ hostvars['localhost']['pxe_mapping_file_path'] }}"
   register: pxe_data_for_cidr
+  no_log: true
   delegate_to: localhost
   connection: local
   run_once: true
@@ -179,8 +180,12 @@
 
 - name: Set HA-related facts
   ansible.builtin.set_fact:
-    enable_k8s_ha: "{{ service_k8s_cluster_ha[0].enable_k8s_ha | default(false) }}"
-    kube_vip: "{{ service_k8s_cluster_ha[0].virtual_ip_address | default('') }}"
+    enable_k8s_ha: >-
+      {{ hostvars['localhost']['service_k8s_deployed_cluster']
+         .enable_k8s_ha | default(false) }}
+    kube_vip: >-
+      {{ hostvars['localhost']['service_k8s_deployed_cluster']
+         .virtual_ip_address | default('') }}
 
 - name: Set fact for pulp mirror
   ansible.builtin.set_fact:
@@ -502,3 +507,18 @@
 - name: Get CSI PowerScale driver dependencies
   when: hostvars['localhost'].get('enable_powerscale_csi', false) | bool
   ansible.builtin.include_tasks: get_powerscale_dependencies.yml
+
+# ---------------------------------------------------------------------------
+# TopoLVM — stage chart + render values/StorageClass on the NFS share
+# FR-3.1: install only when a purpose: kafka entry exists.
+# FR-3.2: create omnia-kafka-local StorageClass; default unchanged.
+# ---------------------------------------------------------------------------
+- name: Resolve kafka disk entries from storage_config
+  ansible.builtin.set_fact:
+    _kafka_disk_entries: >-
+      {{ local_storage | default([])
+         | selectattr('purpose', 'equalto', 'kafka') | list }}
+
+- name: Stage TopoLVM artefacts when a Kafka disk is declared
+  when: _kafka_disk_entries | length > 0
+  ansible.builtin.include_tasks: install_topolvm.yml

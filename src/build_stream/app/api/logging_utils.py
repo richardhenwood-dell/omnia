@@ -16,15 +16,21 @@
 
 Provides per-job file logging with automatic redaction of sensitive data
 (IP addresses, JWT tokens, passwords, API keys, emails) so that job log
-files never contain exploitable information.
+files never contain exploitable information. Redaction uses the shared
+redaction policy (ER-BSM-003 FR-3.3), the same rules as the log query API.
 """
 
 import logging
 import os
 import re
 import traceback
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional
+
+from core.logs.redaction import RedactionService, RedactionTier
+from core.logs.redaction_patterns import REDACTION_SUPPRESSED_LINE
+from core.logs.redaction_policy import RedactionPolicyError, load_policy
 
 _LOG_FORMATTER = logging.Formatter(
     "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -34,33 +40,47 @@ _LOG_BASE = Path(os.getenv("OMNIA_DATA_PATH", "/opt/omnia")) / "build_stream" / 
 
 _job_loggers: Dict[str, logging.Logger] = {}
 
+# job_id becomes a directory and file name, so it must be a single safe path
+# component. Route parameters reach these helpers before JobId validation.
+_SAFE_JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _is_safe_job_id(job_id: str) -> bool:
+    """Return True if *job_id* can be used as a log path component."""
+    return isinstance(job_id, str) and bool(_SAFE_JOB_ID.fullmatch(job_id))
+
 # ---------------------------------------------------------------------------
-# Sensitive-data redaction patterns
+# Sensitive-data redaction (shared redaction policy)
 # ---------------------------------------------------------------------------
-_SENSITIVE_PATTERNS = [
-    # IPv4 addresses  (e.g. 192.168.1.100)
-    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<REDACTED_IP>"),
-    # IPv6 addresses  (simplified – colon-hex groups)
-    (re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b"), "<REDACTED_IP>"),
-    # JWT / Bearer tokens  (three base64url segments separated by dots)
-    (re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "<REDACTED_TOKEN>"),
-    # Authorization header values
-    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9_\-\.]+"), r"\1<REDACTED_TOKEN>"),
-    # password= or passwd= or secret= or api_key= or token= values
-    (re.compile(
-        r"(?i)((?:password|passwd|secret|api_key|apikey|token|auth_token)"
-        r"\s*[=:]\s*)[^\s,;\"']+"
-    ), r"\1<REDACTED>"),
-    # Email addresses
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"), "<REDACTED_EMAIL>"),
-]
+@lru_cache(maxsize=1)
+def get_policy_redaction_service() -> RedactionService:
+    """Return the process-wide policy redaction service (raises RedactionPolicyError)."""
+    # Audit logging and the log query API share this instance, so one policy
+    # (baseline plus operator additions) drives both.
+    # Imported here because retention_config imports this module.
+    from orchestrator.cleanup.retention_config import (  # pylint: disable=import-outside-toplevel
+        build_stream_config_path,
+    )
+    # Policy problems go to the plain logger: log_secure_info would recurse into
+    # this function. The messages carry rule ids and reasons only.
+    logger = logging.getLogger(__name__)
+    try:
+        config_path = build_stream_config_path()
+    except ValueError:
+        logger.error("Invalid OMNIA_PROJECT_NAME; redaction additions ignored")
+        config_path = None
+    policy = load_policy(config_path)
+    for message in policy.operator_errors:
+        logger.error(message)
+    return RedactionService(policy.secret_rules, policy.identifier_rules)
 
 
 def _sanitize_message(message: str) -> str:
-    """Redact sensitive data from a log message."""
-    for pattern, replacement in _SENSITIVE_PATTERNS:
-        message = pattern.sub(replacement, message)
-    return message
+    """Redact secrets and identifiers with the shared policy; withhold the line if it fails."""
+    try:
+        return get_policy_redaction_service().redact(message, RedactionTier.FULL)
+    except RedactionPolicyError:
+        return REDACTION_SUPPRESSED_LINE
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +95,8 @@ def create_job_log_file(job_id: str) -> Optional[Path]:
     Returns:
         Path to the created log file, or ``None`` on failure.
     """
+    if not _is_safe_job_id(job_id):
+        return None
     job_log_dir = _LOG_BASE / job_id
     try:
         job_log_dir.mkdir(parents=True, exist_ok=True)
@@ -111,6 +133,8 @@ def create_stage_log_file(
     Returns:
         None — the log path is set later by the result poller.
     """
+    if not _is_safe_job_id(job_id):
+        return
     job_log_dir = _LOG_BASE / job_id
     try:
         job_log_dir.mkdir(parents=True, exist_ok=True)
@@ -137,6 +161,8 @@ def remove_job_logger(job_id: str) -> None:
 # ---------------------------------------------------------------------------
 def _get_job_log_file(job_id: str) -> Optional[Path]:
     """Return the Path to the job log file if the directory exists."""
+    if not _is_safe_job_id(job_id):
+        return None
     log_file = _LOG_BASE / job_id / f"{job_id}.log"
     if log_file.parent.is_dir():
         return log_file
@@ -226,15 +252,7 @@ def log_auth_info(
     # Only allow safe characters in event log messages
     if not isinstance(message, str):
         message = str(message)
-    
-    # Checkmarx: Remove any potential sensitive patterns before processing
-    # This provides defense-in-depth beyond _sanitize_message()
-    forbidden_patterns = ['password', 'passwd', 'secret', 'token', 'api_key', 'credential']
-    for pattern in forbidden_patterns:
-        if pattern.lower() in message.lower():
-            # Replace with generic placeholder
-            message = re.sub(re.escape(pattern), '<REDACTED>', message, flags=re.IGNORECASE)
-    
+
     logger = logging.getLogger(__name__)
 
     log_message = message
@@ -272,8 +290,9 @@ def log_secure_info(
     """Log a message after redacting sensitive data.
 
     * *identifier* is truncated to its first 8 characters.
-    * IP addresses, JWT tokens, passwords, API keys, and emails are
-      automatically replaced with ``<REDACTED_*>`` placeholders.
+    * Secrets (JWT and bearer tokens, passwords, API keys) are replaced with
+      ``***REDACTED***`` and IP and e-mail addresses with ``<REDACTED_IP>`` and
+      ``<REDACTED_EMAIL>``, using the shared redaction policy.
     * When *job_id* is supplied the entry is also written to the
       per-job log file.
 

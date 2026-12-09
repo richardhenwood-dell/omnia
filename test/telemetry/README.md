@@ -38,6 +38,9 @@ is non-empty, otherwise below `$OMNIA_DATA_PATH/telemetry`. Both flows require
 | `--creds-stdin` | Read only the OIM SSH password from standard input |
 | `--set-domain-creds` / `--update-domain-creds` | Interactively create or update playbook/runtime Telemetry credentials |
 | `--domain-creds-stdin` | Read a validated Telemetry credential JSON object from standard input |
+|| `--set-external-creds` | Prompt only for the OME/SFM appliance credentials that the enabled sources need (`test_creds.yml`); needs a terminal |
+|| `--debug` | Verbose pip output |
+|| `--help` | Show the complete command reference |
 
 `test_creds.yml` is the local Vault-encrypted test-access store. It may contain
 `oim_password` and the enabled OME/SFM fields. The separate runtime store is
@@ -78,6 +81,7 @@ Run from inside the `test/telemetry/` directory:
 | `validate` | `--tags validate` | Input config and credentials validation |
 | `deploy` | `--tags deploy` | Deploy sinks + sources (Kafka, VM, VL, iDRAC, etc.) |
 | `deploy_sinks` | `--tags deploy_sinks` | Deploy sinks only (Kafka, VictoriaMetrics, VictoriaLogs) |
+| (no tag) | no `--tags` | Complete playbook: `fvt/test_playbook.py`, run with `./run_validation.sh fvt_telemetry exec` |
 | `cleanup` | `--tags cleanup` | Cleanup all resources (pods, services, topics, PVCs) |
 | `cleanup_sinks` | `--tags cleanup_sinks` | Cleanup sinks only (with dependency blocking) |
 | `cleanup_idrac` | `--tags cleanup_idrac` | Cleanup iDRAC source only |
@@ -86,7 +90,10 @@ Run from inside the `test/telemetry/` directory:
 | `cleanup_powerscale` | `--tags cleanup_powerscale` | Cleanup PowerScale source only |
 | `cleanup_ufm` | `--tags cleanup_ufm` | Cleanup UFM source only |
 | `cleanup_vast` | `--tags cleanup_vast` | Cleanup VAST source only |
-| *(none)* | *(no tag)* | Full end-to-end (all tags) |
+
+`./run_validation.sh fvt_telemetry exec` (no tag) runs the complete playbook once, from `fvt/test_playbook.py`.
+`./run_validation.sh fvt_telemetry <tag> exec` runs only that tag (`--tags <tag>`, from `fvt/<tag>/test_playbook.py`).
+`./run_validation.sh fvt_telemetry test` (no tag) runs the complete playbook, then verifies every suite of every tag (cleanup and the other explicit-only tags are left out); `./run_validation.sh fvt_telemetry verify` (no tag) runs that verification alone. `./run_validation.sh fvt_telemetry <tag> test` runs that tag's playbook, then the tests of that tag.
 
 ### NFT Tags
 
@@ -101,9 +108,58 @@ Run from inside the `test/telemetry/` directory:
 | Option | Description |
 |--------|-------------|
 | `--suite <name>` | Filter by subfolder (`sinks`, `sources`, `cluster`, `input`) |
-| `--marker <expr>` | Filter by pytest marker expression |
+| `--marker <expr>` | Filter by marker expression (see [Markers](#markers)) |
 | `-v, --verbose` | Increase pytest verbosity |
 | `--debug` | Full debug output (pytest `-vvs`) |
+
+### Markers
+
+Markers decide which tests run. A test can carry several markers, and `--marker`
+selects the tests whose markers match the expression.
+
+| Syntax | Example | Selects |
+|--------|---------|---------|
+| Single | `--marker sanity` | Tests with `sanity` |
+| AND (`+`) | `--marker source+sanity` | Tests with both `source` and `sanity` |
+| OR (`,`) | `--marker sink,source` | Tests with either `sink` or `source` |
+
+Use one operator per expression. Mixing `+` and `,` in one expression is not supported.
+
+**Quality levels (FVT)**
+
+| Marker | Selects | Typical checks |
+|--------|---------|----------------|
+| `sanity` | Must-pass readiness | Pods and services running, CRs and secrets present, config valid, disabled state correct |
+| `functional` | Data and feature behavior | Data reaches Kafka, VictoriaMetrics, or VictoriaLogs; certificates verified end to end; feature flags work |
+
+A test can carry both markers. Such a test runs in either a `sanity` or a
+`functional` run. Use this for a readiness gate that also proves a data path is
+connected, for example `test_ldms_vector_bridge`.
+
+**Scope markers**
+
+| Marker | Selects |
+|--------|---------|
+| `source` | Every appliance source test (iDRAC, LDMS, OME, PowerScale, UFM, VAST, SFM) and their cleanup tests |
+| `sink` | Sink tests (Kafka, VictoriaMetrics, VictoriaLogs) |
+| `idrac`, `ldms`, `ome`, `powerscale`, `ufm`, `vast`, `sfm` | Tests for one appliance |
+
+**Execution markers**
+
+| Marker | Meaning |
+|--------|---------|
+| `precheck` | Environment precheck tests |
+| `deploy` | Runs a playbook. Skipped in `verify`-only runs |
+| `order(n)` | Execution order within a suite. Lower numbers run first |
+
+**NFT markers**
+
+| Marker | Selects |
+|--------|---------|
+| `nft` | All non-functional tests |
+| `performance`, `idempotency`, `resilience` | One NFT category (see [NFT Tags](#nft-tags)) |
+
+Test-level marker assignments for every FVT test case are listed in `fvt/README.md`.
 
 ### Cleanup Configuration (FVT Only)
 
@@ -210,51 +266,6 @@ cp -r <OMNIA_DATA_PATH>/telemetry/log/<OMNIA_PROJECT_NAME> /path/to/backup/
 
 See `nft/README.md` for detailed test case descriptions and recovery instructions.
 
-### NFT: Consolidated Test Execution
-
-**Recommended approach**: Run the full NFT suite with a single command:
-
-```bash
-# Comprehensive NFT execution (both DELETE_SINKS_VOLUME=false and DELETE_SINKS_VOLUME=true scenarios)
-./run_validation.sh nft_telemetry test
-```
-
-This consolidated execution automatically runs:
-1. **Phase 1**: All performance, idempotency, and resilience tests with `DELETE_SINKS_VOLUME=false` (PVCs preserved)
-2. **Phase 2**: Cleanup-with-volume deletion tests with `DELETE_SINKS_VOLUME=true` (all PVCs deleted)
-
-This eliminates the need to run the NFT suite twice with different flags.
-
-**⚠️ IMPORTANT - Data Loss Warning:**
-After NFT completion, the cluster is left in a **fully cleaned-up state** with:
-- All PVCs deleted (Kafka, VictoriaMetrics, VictoriaLogs)
-- Input files deleted (`telemetry_config.yml`, etc.)
-- Log files deleted
-- Credential files deleted
-
-**Before running NFT, back up any data you need to preserve:**
-```bash
-# Backup input files
-cp -r <OMNIA_DATA_PATH>/telemetry/input/<OMNIA_PROJECT_NAME> /path/to/backup/
-
-# Backup logs
-cp -r <OMNIA_DATA_PATH>/telemetry/log/<OMNIA_PROJECT_NAME> /path/to/backup/
-```
-
-See `nft/README.md` for detailed test case descriptions and recovery instructions.
-
-### Marker Expressions
-
-| Syntax | Example | Meaning |
-|--------|---------|---------|
-| Single | `--marker sanity` | Tests with `@pytest.mark.sanity` |
-| AND (`+`) | `--marker source+sanity` | Tests with BOTH markers |
-| OR (`,`) | `--marker sink,source` | Tests with EITHER marker |
-
-Available markers: `sanity`, `functional`, `sink`, `source`, `deploy`,
-`ome`, `ldms`, `sfm`, `ufm`, `vast`, `nft`, `performance`, `idempotency`,
-`resilience`
-
 ### Examples
 
 ```bash
@@ -284,6 +295,14 @@ Available markers: `sanity`, `functional`, `sink`, `source`, `deploy`,
 # FVT - Cleanup with Override (delete all PVCs and artifacts)
 # Edit test_config.yml: delete_sinks_volume: true
 ./run_validation.sh fvt_telemetry cleanup test
+
+# FVT - Run by marker
+./run_validation.sh fvt_telemetry deploy verify --marker sanity                     # All sanity checks
+./run_validation.sh fvt_telemetry deploy verify --marker functional                 # All functional checks
+./run_validation.sh fvt_telemetry deploy verify --marker "source+sanity"            # Sanity checks for all sources
+./run_validation.sh fvt_telemetry deploy verify --marker "sink,source"              # Sinks and sources
+./run_validation.sh fvt_telemetry deploy verify --suite sources --marker powerscale # PowerScale source only
+./run_validation.sh fvt_telemetry deploy verify --suite sources --marker "functional+idrac"  # iDRAC functional checks
 
 # FVT - Optional Source Integration
 # SFM integration only (requires configure_sfm: true and SFM credentials)
@@ -404,6 +423,7 @@ test/telemetry/
 │   │   │   └── test_victorialogs.py
 │   │   └── sources/
 │   │       ├── test_idrac.py
+│   │       ├── test_install_mode.py
 │   │       ├── test_ldms.py
 │   │       ├── test_ome.py
 │   │       ├── test_powerscale.py
@@ -449,6 +469,12 @@ test/telemetry/
 │   ├── test_ome_lifecycle.py  # OME independent metrics/logs reconciliation, etc.
 │   ├── test_kafka_topic_lifecycle.py  # Topic-manifest cleanup, readiness gating
 │   ├── test_disabled_state_fvt.py  # Disabled workload detection, shared-sink health
+│   ├── test_input_validation_fail_closed.py  # validate_input fails closed on unknown or empty tags
+│   ├── test_log_permissions.py  # Restricted Ansible log directory/file permissions
+│   ├── test_idrac_bmc_inventory.py  # iDRAC MySQL <-> bmc_group_data.csv parity
+│   ├── test_project_name_validation.py  # project_name and vault/log path containment
+│   ├── test_ufm_lifecycle.py  # UFM reconciliation contracts (no TEL_UT ID yet)
+│   ├── test_vault_in_memory_read.py  # vault handling in input validation (no TEL_UT ID yet)
 │   ├── cleanup_sinks/         # Cleanup sink dependency checking and short-form syntax
 │   │   ├── test_cleanup_sinks_deps.py  # Dependency checking tests (V019-V035)
 │   │   ├── test_cleanup_sinks_shortform.py  # Short-form parameter tests (V036-V045)
@@ -458,7 +484,10 @@ test/telemetry/
 └── nft/                      # Non-Functional Tests
     ├── test_performance.py   # Performance thresholds (validate, deploy, cleanup)
     ├── test_idempotency.py   # Idempotency tests (deploy, cleanup)
-    └── test_resilience.py    # Resilience tests (pod recovery, reboot, lifecycle)
+    ├── test_resilience.py    # Resilience tests (pod recovery, reboot, lifecycle)
+    ├── test_powerscale_channels.py  # PowerScale metrics/logs channel transitions (TEL_NFT_025)
+    ├── test_idrac_bmc_inventory.py  # iDRAC BMC delete/re-add in bmc_group_data.csv (TEL_NFT_026)
+    └── test_ldms_config_transitions.py  # LDMS configuration transitions (TEL_NFT_027)
 ```
 
 ## Test Case Summary
@@ -493,10 +522,12 @@ test/telemetry/
 | OME Lifecycle | 7 | ut |
 | Kafka Topic Lifecycle | 3 | ut |
 | Disabled-State FVT Helpers | 7 | ut |
-| Cleanup Sinks Dependency Checking | 17 | ut |
-| Cleanup Sinks Short-Form Parameters | 9 | ut |
-| Cleanup Sinks Parameter Normalization | 17 | ut |
-| **UT Total** | **113 tests / 113 reportable IDs** | |
+| Project Name and Path Validation | 5 | ut |
+| Input Validation Fail-Closed | 5 | ut |
+| Ansible Log Permissions | 1 | ut |
+| iDRAC BMC Inventory | 10 | ut |
+| Cleanup Sinks (dependency, short-form, normalization; IDs in test docstrings) | 42 | ut |
+| **UT Total** | **119 IDs (77 registered + 42 documented)** | |
 
 **Note**: Detailed cleanup_sinks dependency checking and short-form parameter tests have been moved from FVT to UT to provide faster, more granular testing. FVT cleanup now focuses on simple single-execution patterns with basic verification.
 
@@ -506,21 +537,24 @@ test/telemetry/
 |------|-----|--------|
 | Performance | 4 | nft + performance |
 | Idempotency | 7 | nft + idempotency |
-| Resilience | 10 | nft + resilience |
-| **NFT Total** | **21** | |
+| Resilience | 11 | nft + resilience |
+| Source channels, inventory and LDMS transitions | 3 | nft + source / ldms |
+| Resilience setup | 1 | nft + resilience |
+| **NFT Total** | **26 tests / 27 IDs** | TEL_NFT_019 is registered, but no test function uses it |
 
 NFT cleanup tests run in two phases: Phase 1 (without volume deletion,
 PVCs preserved) and Phase 2 (with volume deletion, all PVCs deleted).
-All 21 tests execute in a single `./run_validation.sh nft_telemetry test` run.
+All 26 NFT tests execute in a single `./run_validation.sh nft_telemetry test` run.
 
-### Grand Total: **274 tests / 264 reportable IDs**
+### Totals
 
 | Suite | Tests | Reportable IDs |
 |-------|-------|----------------|
 | FVT | 140 | 130 |
-| UT | 113 | 113 |
-| NFT | 21 | 21 |
-| **Total** | **274** | **264** |
+| UT | 119 IDs (77 registered + 42 documented) | 119 |
+| NFT | 26 | 27 |
+
+The FVT and UT figures were not re-counted by a test run; confirm them with `pytest --collect-only` before quoting them.
 
 Optional-source configuration determines which source-related cases
 run or skip in a particular environment.

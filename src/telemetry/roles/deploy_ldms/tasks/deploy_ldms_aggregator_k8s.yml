@@ -23,6 +23,13 @@
 
 # ---- Prepare Helm chart files on kube_vip host ----
 
+- name: Read checksum of the deployed LDMS decomposition
+  ansible.builtin.stat:
+    path: "{{ ldms_aggregator_share_path }}/nersc-ldms-aggr/scripts/decomp.json"
+    get_checksum: true
+    checksum_algorithm: sha1
+  register: ldms_deployed_decomp_stat
+
 - name: Synchronize LDMS aggregator Helm chart files
   ansible.builtin.copy:
     src: "{{ role_path }}/files/nersc-ldms-aggr"
@@ -66,12 +73,22 @@
 # StatefulSet restart) on every deploy. Only the Ansible-rendered dynamic
 # inputs (machine config, host map) and missing generated templates should
 # trigger a rebuild.
+# decomp.json is embedded in the nersc-ldms-bin ConfigMap at build time, so a
+# content change (compared by checksum, not by the copy result, which can also
+# report mode-only changes) must rebuild the ConfigMap and restart the store.
 - name: Determine whether LDMS aggregator configuration must be rebuilt
   ansible.builtin.set_fact:
     ldms_aggregator_build_required: >-
       {{
         (ldms_machine_config_result.changed | default(false) | bool)
         or (ldms_host_map_result.changed | default(false) | bool)
+        or
+        (
+          (ldms_deployed_decomp_stat.stat.checksum | default(''))
+          != (lookup('ansible.builtin.file',
+                     role_path ~ '/files/nersc-ldms-aggr/scripts/decomp.json',
+                     rstrip=false) | hash('sha1'))
+        )
         or
         (
           ldms_generated_config_files.results
@@ -120,7 +137,7 @@
 
 - name: Copy munge key to kube_vip host
   ansible.builtin.copy:
-    src: "/tmp/munge.key"
+    src: "{{ munge_key_tempfile.path }}"
     dest: "{{ ldms_aggregator_share_path }}/munge.key"
     mode: "{{ file_permissions_400 }}"
   when: munge_key_check_result | default(false) | bool
@@ -146,13 +163,17 @@
   register: host_map_count
   changed_when: false
 
-- name: Validate LDMS host map contains reachable sampler nodes
+# The host map falls back to every LDMS inventory node when no sampler node is
+# deployable (see build_deployment_inventory.yml), so it can only be empty when
+# the cluster inventory itself defines no Slurm nodes, which is a
+# configuration error rather than a node-health problem.
+- name: Validate LDMS host map contains sampler nodes
   ansible.builtin.assert:
     that:
       - host_map_count.stdout | int > 0
     fail_msg: >-
       The LDMS host map is empty, so the aggregator cannot be configured.
-      Verify the reachable Slurm inventory built during LDMS preflight.
+      Verify that the cluster inventory defines Slurm nodes.
 
 # ---- Reconcile K8s secrets required by the Helm chart ----
 
@@ -160,8 +181,8 @@
   ansible.builtin.shell: >-
     set -o pipefail &&
     kubectl create secret generic nersc-munge-key
-    --from-file=munge.key={{ ldms_aggregator_share_path }}/munge.key
-    -n {{ telemetry_namespace }} --dry-run=client --output=yaml |
+    --from-file=munge.key={{ (ldms_aggregator_share_path + '/munge.key') | quote }}
+    -n {{ telemetry_namespace | quote }} --dry-run=client --output=yaml |
     kubectl apply -f -
   args:
     executable: /bin/bash
@@ -176,8 +197,8 @@
   ansible.builtin.shell: >-
     set -o pipefail &&
     kubectl create secret generic nersc-ldms-ovis-auth
-    --from-file=ldmsauth.conf={{ ldms_aggregator_share_path }}/ldmsauth.conf
-    -n {{ telemetry_namespace }} --dry-run=client --output=yaml |
+    --from-file=ldmsauth.conf={{ (ldms_aggregator_share_path + '/ldmsauth.conf') | quote }}
+    -n {{ telemetry_namespace | quote }} --dry-run=client --output=yaml |
     kubectl apply -f -
   args:
     executable: /bin/bash

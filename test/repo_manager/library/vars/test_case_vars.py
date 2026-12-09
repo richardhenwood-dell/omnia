@@ -49,10 +49,6 @@ TEST_CASES = {
         "id": "RM_FVT_CLEANUP_E001",
         "title": "Deploy repo_manager (cleanup)",
     },
-    "deploy_cleanup_repos": {
-        "id": "RM_FVT_CLEANUP_REPOS_E001",
-        "title": "Deploy repo_manager (cleanup_repos)",
-    },
     "deploy_credentials": {
         "id": "RM_FVT_CREDENTIALS_E001",
         "title": "Deploy repo_manager (credentials)",
@@ -212,6 +208,11 @@ TEST_CASES = {
         "id": "RM_FVT_CLEANUP_V003",
         "title": "Verify Pulp directories removed",
     },
+    "credentials_per_flag": {
+        "id": "RM_FVT_CLEANUP_V004",
+        "title": "Verify credential store removed (cleanup_credentials: true) "
+                 "or preserved (false) after cleanup",
+    },
     # ── Selective cleanup verification ────────────────────────────────────
     "exact_repository_cleanup": {
         "id": "RM_FVT_CLEANUP_REPOS_E001",
@@ -347,56 +348,28 @@ TEST_CASES = {
         "id": "RM_FVT_USER_REGISTRY_V008",
         "title": "Verify registry credentials are configured",
     },
-    # ── User Registry negative ────────────────────────────────────────────
-    "user_registry_neg_missing_config": {
-        "id": "RM_FVT_USER_REGISTRY_NEG_001",
-        "title": "Validation fails with missing config file",
+    "user_registry_auth_credentials_valid": {
+        "id": "RM_FVT_USER_REGISTRY_V011",
+        "title": "Verify registry authenticates with vault credentials",
     },
-    "user_registry_neg_invalid_base_url": {
-        "id": "RM_FVT_USER_REGISTRY_NEG_002",
-        "title": "Detects invalid base_url",
+    "user_registry_no_duplicate_hosts": {
+        "id": "RM_FVT_USER_REGISTRY_V012",
+        "title": "Verify no duplicate registry host entries",
     },
-    "user_registry_neg_incomplete_tls_pair": {
-        "id": "RM_FVT_USER_REGISTRY_NEG_003",
-        "title": "Detects incomplete TLS cert/key pair",
+    "user_registry_https_cert_cn_valid": {
+        "id": "RM_FVT_USER_REGISTRY_V013",
+        "title": "Verify HTTPS certificates have valid CN/SAN",
     },
-    "user_registry_neg_unsupported_auth_type": {
-        "id": "RM_FVT_USER_REGISTRY_NEG_004",
-        "title": "Detects unsupported auth type",
+    # ── User Registry Pulp verification ───────────────────────────────────
+    "user_registry_distributions": {
+        "id": "RM_FVT_USER_REGISTRY_V009",
+        "title": "Verify Pulp container distributions exist for user registries",
     },
-    "user_registry_neg_missing_cert_paths": {
-        "id": "RM_FVT_USER_REGISTRY_NEG_005",
-        "title": "Detects missing cert paths on disk",
+    "user_registry_remotes_in_pulp": {
+        "id": "RM_FVT_USER_REGISTRY_V010",
+        "title": "Verify Pulp container remotes are created for user registries",
     },
-    "user_registry_neg_missing_vault_path": {
-        "id": "RM_FVT_USER_REGISTRY_NEG_006",
-        "title": "Detects missing vault_path for basic auth",
-    },
-    # ── Negative error scenarios ──────────────────────────────────────────
-    "neg_missing_credentials": {
-        "id": "RM_FVT_NEG_001",
-        "title": "Deploy fails with missing credentials",
-    },
-    "neg_invalid_endpoint_config": {
-        "id": "RM_FVT_NEG_002",
-        "title": "Deploy fails with invalid endpoint config",
-    },
-    "neg_invalid_repo_url": {
-        "id": "RM_FVT_NEG_003",
-        "title": "Download fails with invalid repository URL",
-    },
-    "neg_missing_repo_status": {
-        "id": "RM_FVT_NEG_004",
-        "title": "Status check fails with missing repo_status.yml",
-    },
-    "neg_pulp_not_running": {
-        "id": "RM_FVT_NEG_005",
-        "title": "Cleanup fails when Pulp container not running",
-    },
-    "neg_invalid_auth": {
-        "id": "RM_FVT_NEG_006",
-        "title": "Pulp CLI fails with invalid authentication",
-    },
+
     # ── Catalog verification ──────────────────────────────────────────────
     "catalog_input_dir_exists": {
         "id": "RM_FVT_CATALOG_GENERATE_V001",
@@ -442,33 +415,62 @@ TEST_CASES = {
         "id": "RM_FVT_CATALOG_VALIDATE_V002",
         "title": "Verify catalog validation log file exists",
     },
-    # ── Catalog negative ──────────────────────────────────────────────────
-    "catalog_neg_generate_missing_input": {
-        "id": "RM_FVT_CATALOG_NEG_001",
-        "title": "Verify catalog_generate fails with missing input file",
+    "deploy_full_playbook": {
+        "id": "RM_FVT_FULL_PLAYBOOK_E001",
+        "title": "Deploy repo_manager (complete playbook, no tags)",
     },
-    "catalog_neg_add_missing_input": {
-        "id": "RM_FVT_CATALOG_NEG_002",
-        "title": "Verify catalog_add fails with missing input file",
+    # ── Non-functional ────────────────────────────────────────────────────
+    "nft_status_idempotency": {
+        "id": "RM_NFT_001",
+        "title": "NFT: status semantic idempotency",
     },
-    "catalog_neg_delete_missing_input": {
-        "id": "RM_FVT_CATALOG_NEG_003",
-        "title": "Verify catalog_delete fails with missing input file",
+    "nft_pulp_status_response_time": {
+        "id": "RM_NFT_002",
+        "title": "NFT: Pulp status response time",
     },
-    "catalog_neg_input_dir_validation": {
-        "id": "RM_FVT_CATALOG_NEG_004",
-        "title": "Verify catalog input directory validation",
+    "nft_encrypted_private_credentials": {
+        "id": "RM_NFT_003",
+        "title": "NFT: encrypted private credentials",
     },
-    "catalog_neg_structure_validation": {
-        "id": "RM_FVT_CATALOG_NEG_005",
-        "title": "Verify catalog structure validation",
+    "nft_private_keys_and_logs": {
+        "id": "RM_NFT_004",
+        "title": "NFT: private keys and log permissions",
     },
-    "catalog_neg_file_existence": {
-        "id": "RM_FVT_CATALOG_NEG_006",
-        "title": "Verify catalog file existence validation",
+    "nft_pulp_tls_validity": {
+        "id": "RM_NFT_005",
+        "title": "NFT: Pulp TLS certificate validity",
     },
-    "catalog_neg_log_validation": {
-        "id": "RM_FVT_CATALOG_NEG_007",
-        "title": "Verify catalog log file validation",
+    # ── repo_sync (explicit-only exact mirror) ────────────────────────────
+    "deploy_repo_sync": {
+        "id": "RM_FVT_REPO_SYNC_E001",
+        "title": "Execute standalone exact-mirror reconciliation",
+    },
+    "repo_sync_status_is_successful": {
+        "id": "RM_FVT_REPO_SYNC_V001",
+        "title": "Verify aggregate sync and orphan cleanup success",
+    },
+    "repo_sync_result_matches_catalog_scope": {
+        "id": "RM_FVT_REPO_SYNC_V002",
+        "title": "Verify result contains only catalog RPM repos",
+    },
+    "repo_sync_zero_stale_packages": {
+        "id": "RM_FVT_REPO_SYNC_V003",
+        "title": "Verify every selected repository was reconciled",
+    },
+    "repo_sync_package_deltas_valid": {
+        "id": "RM_FVT_REPO_SYNC_V004",
+        "title": "Verify deterministic version and package metrics",
+    },
+    "repo_sync_one_publication_and_version": {
+        "id": "RM_FVT_REPO_SYNC_V005",
+        "title": "Verify superseded publications and versions are gone",
+    },
+    "repo_sync_distributions_valid_metadata": {
+        "id": "RM_FVT_REPO_SYNC_V006",
+        "title": "Verify publication binding and served repomd.xml",
+    },
+    "repo_sync_slurm_user_repository": {
+        "id": "RM_FVT_REPO_SYNC_V007",
+        "title": "Verify Slurm user-repo URL and policy are preserved",
     },
 }

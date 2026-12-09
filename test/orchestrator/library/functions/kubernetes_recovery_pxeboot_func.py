@@ -16,6 +16,7 @@
 
 import ipaddress
 import time
+from typing import Any, Dict
 
 from ..vars.pxeboot_vars import (
     ETCD_HEALTH_WAIT_TIMEOUT_SECONDS,
@@ -36,6 +37,7 @@ from ._pxeboot_helpers import (
     wait_for_cloud_init,
     wait_for_remote_command,
 )
+from ._workload_helpers import etcd_declared
 from ._workload_helpers import kubernetes_context as _context
 from ._workload_helpers import optional_skip as _skip
 from .kubernetes_etcd_pxeboot_func import check_kubernetes_etcd_health
@@ -46,19 +48,11 @@ from .kubernetes_runtime_pxeboot_func import (
 
 
 def _vip_configuration(context, config) -> tuple[bool, str]:
-    cluster_name = str(config.get("cluster_name", ""))
-    entries = context["high_availability_config"].get("service_k8s_cluster_ha", [])
-    matches = [
-        entry
-        for entry in entries
-        if isinstance(entry, dict) and entry.get("cluster_name") == cluster_name
-    ]
-    if len(matches) != 1:
-        raise ValueError("Kubernetes HA configuration is missing or ambiguous")
-    enabled = bool(matches[0].get("enable_k8s_ha", False))
+    del context  # HA settings now live on the selected deployed cluster.
+    enabled = bool(config.get("enable_k8s_ha", False))
     if not enabled:
         return False, ""
-    vip = str(ipaddress.ip_address(str(matches[0].get("virtual_ip_address", ""))))
+    vip = str(ipaddress.ip_address(str(config.get("virtual_ip_address", ""))))
     return enabled, vip
 
 
@@ -155,7 +149,7 @@ def _cluster_node_name(host, control, row) -> str:
     return name
 
 
-def check_kubernetes_control_plane_recovery(host):
+def check_kubernetes_control_plane_recovery(host) -> Dict[str, Any]:
     """Reboot the VIP owner and verify failover, cloud-init, and node recovery."""
     summary = "Kubernetes control-plane recovery"
     try:
@@ -235,7 +229,7 @@ def check_kubernetes_control_plane_recovery(host):
         final_vip_ok = len(final_owners) == 1
         etcd = _wait_for_etcd_health(host) if ready_ok else {"success": False}
         local_etcd = check_kubernetes_local_etcd_integrity(host)
-        local_etcd_required = bool(config.get("etcd_on_local_disk", False))
+        local_etcd_required = etcd_declared(context)
         local_etcd_ok = (
             local_etcd["success"] if local_etcd_required else True
         )
@@ -293,7 +287,7 @@ def check_kubernetes_control_plane_recovery(host):
         return runtime_exception(summary, exc)
 
 
-def check_kubernetes_local_etcd_recovery(host):
+def check_kubernetes_local_etcd_recovery(host) -> Dict[str, Any]:
     """Reboot one control plane and prove local-etcd identity is preserved."""
     summary = "Kubernetes local-etcd reboot persistence"
     try:
@@ -303,8 +297,8 @@ def check_kubernetes_local_etcd_recovery(host):
                 "Select the reboot marker to authorize a node reboot",
             )
         _context_data, rows, control, config = _context(host)
-        if not rows or not bool(config.get("etcd_on_local_disk", False)):
-            return _skip(summary, "etcd_on_local_disk is disabled")
+        if not rows or not etcd_declared(_context_data):
+            return _skip(summary, "No etcd local_storage entry declared")
         control_rows = [
             row for row in rows if "control_plane" in row["EXPECTED_FUNCTIONAL_GROUP"]
         ]

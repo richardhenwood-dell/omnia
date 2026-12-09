@@ -59,6 +59,7 @@ from .s3_func import (                               # noqa: F401
 
 # --- Registry checks ---------------------------------------------------------
 from .registry_func import (                         # noqa: F401
+    check_registry_image,
     check_registry_images,
 )
 
@@ -83,7 +84,8 @@ from .cleanup_func import (                          # noqa: F401
     check_services_removed,
     check_firewall_ports_removed,
     check_s3cfg_removed,
-    check_credentials_removed,
+    check_credentials_per_flag,
+    cleanup_credentials_enabled,
     check_build_output_removed,
     check_registry_cleaned,
 )
@@ -127,6 +129,7 @@ __all__ = [
     "check_s3_buckets",
     "check_s3_bucket_images",
     # Registry checks
+    "check_registry_image",
     "check_registry_images",
     # Build status / functional groups
     "check_build_status_file",
@@ -142,7 +145,8 @@ __all__ = [
     "check_services_removed",
     "check_firewall_ports_removed",
     "check_s3cfg_removed",
-    "check_credentials_removed",
+    "check_credentials_per_flag",
+    "cleanup_credentials_enabled",
     "check_build_output_removed",
     "check_registry_cleaned",
     # Precheck

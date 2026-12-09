@@ -14,7 +14,8 @@
 
 ---
 # K8s Cleanup for OIM Node
-# Focuses on cleaning up K8s-related NFS data only
+# Focuses on unmounting K8s storage and removing fstab entries
+# NFS data cleanup must be performed manually (see README.md)
 
 - name: Load K8s component configuration
   ansible.builtin.include_vars:
@@ -23,7 +24,7 @@
 
 - name: Display K8s cleanup start
   ansible.builtin.debug:
-    msg: "Starting K8s cleanup operations (OIM node - cleaning K8s NFS data)"
+    msg: "Starting K8s cleanup operations (OIM node - unmounting storage and removing fstab entries)"
   tags: k8s
 
 - name: Load Omnia configuration for K8s storage reference
@@ -67,6 +68,12 @@
   ansible.builtin.set_fact:
     cleanup_k8s_mount_point: "{{ cleanup_k8s_storage_matches[0].mount_point }}"
     cleanup_k8s_nfs_source: "{{ cleanup_k8s_storage_matches[0].source }}"
+  tags: k8s
+
+# Kafka Local Storage Ordering Guard and Teardown
+# Must execute BEFORE unmounting K8s storage or removing shared data
+- name: Kafka Local Storage | Run local storage teardown
+  ansible.builtin.include_tasks: "{{ role_path }}/components/k8s/tasks/cleanup_local_storage.yml"
   tags: k8s
 
 # Shared data is removed wherever the shared filesystem is reachable locally,

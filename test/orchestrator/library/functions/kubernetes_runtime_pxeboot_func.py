@@ -18,7 +18,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Dict
 
 from omnia_auto import load_test_config
 
@@ -35,6 +35,7 @@ from ._pxeboot_helpers import (
     runtime_exception,
     runtime_result,
 )
+from ._workload_helpers import etcd_declared
 from ._workload_helpers import (
     kubernetes_context as _context,
 )
@@ -93,7 +94,7 @@ def _within_minor_skew(
     return -older <= delta <= newer
 
 
-def check_kubernetes_version_compatibility(host):
+def check_kubernetes_version_compatibility(host) -> Dict[str, Any]:
     """Verify kubectl, server, kubeadm, kubelet, and CRI-O version alignment."""
     summary = "Kubernetes component version compatibility"
     try:
@@ -210,7 +211,7 @@ def check_kubernetes_version_compatibility(host):
         return runtime_exception(summary, exc)
 
 
-def check_kubernetes_configured_versions(host):
+def check_kubernetes_configured_versions(host) -> Dict[str, Any]:
     """Verify deployed Kubernetes components match the catalog version."""
     summary = "Kubernetes configured component versions"
     try:
@@ -453,11 +454,11 @@ def _local_etcd_node_state(host, row) -> tuple[bool, str]:
     uuid = str(selected.get("uuid") or "")
     label = str(selected.get("label") or "")
     fstype = str(selected.get("fstype") or "").lower()
-    expected_fstab_source = f"UUID={uuid}" if uuid else ""
+    # local-disk-prep.sh writes fstab using LABEL=omnia_etcd (not UUID)
     fstab_ok = (
         fstab.rc == 0
         and len(fstab_lines) == 1
-        and fstab_lines[0].startswith(expected_fstab_source + "|")
+        and fstab_lines[0].startswith("LABEL=omnia_etcd|")
         and "|/var/lib/etcd|ext4|" in fstab_lines[0]
     )
     boss_disks = [
@@ -476,8 +477,7 @@ def _local_etcd_node_state(host, row) -> tuple[bool, str]:
             mount_type == "ext4",
             bool(selected),
             fstype == "ext4",
-            label == "etcd_data",
-            bool(uuid),
+            label == "omnia_etcd",
             selected_disk_name != root_disk_name,
             fstab_ok,
             permissions.rc == 0 and permissions.stdout.strip() == "etcd|etcd|700",
@@ -502,8 +502,8 @@ def _control_plane_check(host, summary: str, node_state, failure: str):
     _runtime, rows, _control, config = _context(host)
     if not rows:
         return _skip(summary, "No Kubernetes nodes are mapped")
-    if not bool(config.get("etcd_on_local_disk", False)):
-        return _skip(summary, "etcd_on_local_disk is disabled")
+    if not etcd_declared(_runtime):
+        return _skip(summary, "No etcd local_storage entry declared")
     control_rows = [
         row for row in rows if "control_plane" in row["EXPECTED_FUNCTIONAL_GROUP"]
     ]
@@ -525,7 +525,7 @@ def _control_plane_check(host, summary: str, node_state, failure: str):
     )
 
 
-def check_kubernetes_local_etcd_integrity(host):
+def check_kubernetes_local_etcd_integrity(host) -> Dict[str, Any]:
     """Verify local-etcd disk selection, filesystem, mount, and boot persistence."""
     summary = "Kubernetes local-etcd storage integrity"
     try:
@@ -560,7 +560,7 @@ def _local_etcd_provisioning_state(host, row) -> tuple[bool, str]:
     completed = _completed_this_boot(states, boot_time)
     scripts_ok = setup_script.rc == 0 and update_script.rc == 0
     logged_disks = re.findall(
-        r"(?:found|candidate|disk):\s*/dev/([A-Za-z0-9._-]+)",
+        r"Resolved disk:\s*/dev/([A-Za-z0-9._-]+)",
         selection_log.stdout,
     )
     selection_logged = selected_name in logged_disks
@@ -582,7 +582,7 @@ def _local_etcd_provisioning_state(host, row) -> tuple[bool, str]:
     return ok, detail
 
 
-def check_kubernetes_local_etcd_provisioning(host):
+def check_kubernetes_local_etcd_provisioning(host) -> Dict[str, Any]:
     """Verify GPT selection and local-etcd provisioning artifacts."""
     summary = "Kubernetes local-etcd provisioning contract"
     try:
@@ -596,7 +596,7 @@ def check_kubernetes_local_etcd_provisioning(host):
         return runtime_exception(summary, exc)
 
 
-def check_kubernetes_local_etcd_media(host):
+def check_kubernetes_local_etcd_media(host) -> Dict[str, Any]:
     """Verify every control plane places etcd on the configured disk media."""
     summary = "Kubernetes local-etcd disk media"
     try:

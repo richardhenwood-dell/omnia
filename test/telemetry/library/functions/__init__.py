@@ -62,6 +62,7 @@ from .telemetry_func import (
     is_logs_enabled,
     is_sink_enabled,
     is_sink_enabled_for_source,
+    is_bridge_enabled,
     load_telemetry_config_from_target,
     check_target_connectivity,
     check_env_vars_present,
@@ -117,7 +118,6 @@ from .ome_func import (
     update_ome_forwarder_settings,
     verify_ome_kafka_topics,
     verify_ome_data_in_kafka,
-    compare_ome_cert_with_local,
 )
 from .ome_victoria_func import (
     verify_ome_logs_in_victoria,
@@ -212,6 +212,7 @@ __all__ = [
     "is_logs_enabled",
     "is_sink_enabled",
     "is_sink_enabled_for_source",
+    "is_bridge_enabled",
     "load_telemetry_config_from_target",
     "check_target_connectivity",
     "check_env_vars_present",
@@ -258,7 +259,6 @@ __all__ = [
     "update_ome_forwarder_settings",
     "verify_ome_kafka_topics",
     "verify_ome_data_in_kafka",
-    "compare_ome_cert_with_local",
     "verify_ome_logs_in_victoria",
     "verify_ome_metrics_in_victoria",
     # sfm

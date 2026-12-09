@@ -34,10 +34,14 @@ credential_files:
 
 # Credential prompt definitions (flat structure matching image_build_manager pattern)
 bs_cred_config:
-  mandatory:
-    - password: gitlab_root_password
-    - password: gitlab_ssh_password
+  mandatory: []
   conditional_mandatory:
+    - password: gitlab_root_password
+      condition: "{{ (enable_build_stream | default(false) | bool) and (gitlab_mode | default('')) == 'hosted' }}"
+    - password: gitlab_ssh_password
+      condition: "{{ (enable_build_stream | default(false) | bool) and (gitlab_mode | default('')) == 'hosted' }}"
+    - password: gitlab_api_token
+      condition: "{{ (enable_build_stream | default(false) | bool) and (gitlab_mode | default('')) == 'external' }}"
     - username: build_stream_auth_username
       password: build_stream_auth_password
       condition: "{{ enable_build_stream | default(false) | bool }}"
@@ -54,6 +58,13 @@ bs_password_length_fail_msg: "Failed. build_stream_auth_password must be at leas
 bs_password_match_fail_msg: "Failed. Passwords do not match. Please try again."
 bs_credential_encrypt_fail_msg: "Failed to encrypt build stream credential file."
 bs_password_hash_fail_msg: "Failed to generate Argon2 password hash for build stream registrar."
+
+# Decrypted credentials are written only to memory-backed storage (tmpfs), never to persistent disk
+credential_tmp_dir: "/dev/shm"
+bs_credential_decrypt_fail_msg: >-
+  Failed to decrypt or load {{ bs_credential_file_path }}. Verify that
+  {{ bs_credential_vault_path }} is the correct vault key and that the
+  credential file is not corrupted, then re-run the playbook.
 
 # Vault search key
 ansible_vault_search_key: "$ANSIBLE_VAULT;"

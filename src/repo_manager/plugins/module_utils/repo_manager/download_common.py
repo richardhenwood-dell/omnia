@@ -85,6 +85,8 @@ from ansible.module_utils.repo_manager.software_utils import build_repo_name
 from ansible.module_utils.repo_manager.security_utils import (
     render_catalog_placeholders,
     validate_artifact_url,
+    validate_cli_argument,
+    validate_cli_path,
     normalize_pulp_distribution_url,
     parse_python_requirement,
     validate_artifact_identifier,
@@ -324,7 +326,7 @@ def download_file_distribution(distribution_name, dl_directory, relative_path, l
 
     try:
         cmd = pulp_file_commands["show_distribution"] % distribution_name
-        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True, shell=False)
         data = json.loads(result.stdout)
 
         pulp_config = load_pulp_config(CLI_FILE_PATH)
@@ -618,7 +620,8 @@ def process_file(repository_name, _output_file, relative_path,
             logger.info(f"File already exists: {file_path}. Skipping download.")
         else:
             logger.info("File does not exist. Downloading file...")
-            download_command = ["wget", "-c", "-O", file_path, url]
+            validate_cli_path(file_path, "file path")
+            download_command = ["wget", "-c", "-O", file_path, "--", url]
             if not execute_command(download_command, logger):
                 logger.error(f"Failed to download the file: {url}")
                 return "Failed"
@@ -817,7 +820,7 @@ def process_manifest(file, status_file_path, content_base_dir, repo_name, logger
             )
         else:
             subprocess.run(
-                ['wget', '-q', '--spider', '--tries=1', url], check=True
+                ['wget', '-q', '--spider', '--tries=1', '--', url], check=True
             )
             status = handle_post_request(
                 repository_name, relative_path, base_path, url,
@@ -1187,7 +1190,7 @@ def process_tarball(package, status_file_path, version_variables, content_base_d
                 )
                 subprocess.run([
                     'wget', '-q', '--spider', '--tries=1',
-                    '--user-agent', agent, url,
+                    '--user-agent', agent, '--', url,
                 ], check=True)
                 status = handle_post_request(
                     repository_name, relative_path, base_path, url,
@@ -1313,7 +1316,8 @@ def process_iso(package, status_file_path,
                 )
             else:
                 subprocess.run(
-                    ['wget', '-q', '--spider', '--tries=1', url], check=True
+                    ['wget', '-q', '--spider', '--tries=1', '--', url],
+                    check=True,
                 )
                 status = handle_post_request(
                     repository_name, output_file, base_path, url,

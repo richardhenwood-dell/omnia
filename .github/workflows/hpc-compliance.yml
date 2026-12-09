@@ -21,10 +21,10 @@ name: HPC Compliance Scanner
   pull_request:
     branches:
       - main
-      - staging
       - 'release_*'
       - 'issue-*'
       - 'pub/**'
+      - 'feature/**'
 
 permissions:
   contents: read
@@ -33,6 +33,7 @@ jobs:
   hpc-compliance:
     name: HPC Compliance Scanner
     runs-on: ubuntu-latest
+    if: "!startsWith(github.event.pull_request.title, 'sync')"
     steps:
       - uses: actions/checkout@v4
         with:

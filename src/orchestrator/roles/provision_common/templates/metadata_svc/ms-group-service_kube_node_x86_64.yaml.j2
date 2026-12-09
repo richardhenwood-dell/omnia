@@ -21,6 +21,14 @@
       disable_root: false
 
       write_files:
+{% if kafka_disk_entry is not none %}
+        - path: /usr/local/bin/local-disk-prep.sh
+          owner: root:root
+          permissions: '{{ file_mode_755 }}'
+          content: |
+            {{ lookup('template', 'templates/k8s-scripts/local-disk-prep.sh.j2') | indent(12) }}
+
+{% endif %}
         - path: /usr/local/bin/doca-install.sh
           owner: root:root
           permissions: '{{ file_mode_755 }}'
@@ -196,10 +204,10 @@
 {% endfor %}
         # K8s NFS mount entries
         - mkdir -pv /tmp/crio-storage {{ k8s_client_mount_path }} /var/lib/kubelet /etc/kubernetes /var/log/pods /var/lib/packages
-        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubelet   /var/lib/kubelet     nfs noatime,nolock 0 0" >> /etc/fstab
-        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubernetes   /etc/kubernetes      nfs noatime,nolock 0 0" >> /etc/fstab
-        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/pod-logs   /var/log/pods      nfs noatime,nolock 0 0" >> /etc/fstab
-        - echo "{{ k8s_nfs_server_path }}/packages   /var/lib/packages        nfs    noatime,nolock     0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubelet   /var/lib/kubelet     nfs {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }} 0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/kubernetes   /etc/kubernetes      nfs {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }} 0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}/pod-logs   /var/log/pods      nfs {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }} 0 0" >> /etc/fstab
+        - echo "{{ k8s_nfs_server_path }}/packages   /var/lib/packages        nfs    {{ k8s_nfs_mnt_opts | default(k8s_nfs_default_mnt_opts) }}     0 0" >> /etc/fstab
         - echo "tmpfs   /tmp/crio-storage   tmpfs   size={{ k8s_crio_storage_size }},noatime,nodev,nosuid   0 0" >> /etc/fstab
         - sudo swapoff -a
         - sudo sed -i '/ swap / s/^/#/' /etc/fstab
@@ -293,6 +301,15 @@
           trap - EXIT
         - systemctl restart rpcbind
         - mount -av
+{% if kafka_disk_entry is not none %}
+        - |
+          /usr/local/bin/local-disk-prep.sh --purpose kafka --entry {{ kafka_disk_entry.name | quote }} --node "{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}" \
+            --status-dir {{ k8s_client_mount_path }}/local_disk_mapping \
+            --map-file {{ k8s_client_mount_path }}/local_disk_mapping/disk-map.approved.json \
+            --disk-type {{ kafka_disk_entry.disk_type }} --disk-identity {{ kafka_disk_entry.disk_identity | default('serial') }} \
+            {{ kafka_model_arg }} --volume-group {{ kafka_disk_entry.volume_group }} \
+            || { /usr/local/bin/local-disk-prep.sh --label-only --purpose kafka --entry {{ kafka_disk_entry.name | quote }} --node "{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}" --status-dir {{ k8s_client_mount_path }}/local_disk_mapping || true; exit 1; }
+{% endif %}
         - cp {{ k8s_client_mount_path }}/pulp_webserver.crt /etc/pki/ca-trust/source/anchors
         - update-ca-trust extract
         - sed -i 's/^gpgcheck=1/gpgcheck=0/' /etc/dnf/dnf.conf
@@ -358,9 +375,29 @@
               sleep 10
             done
             echo "kube-vip (${KUBE_VIP}) is reachable. Joining this service_kube_node_x86_64 to the cluster now."
-            JOIN_CMD="$(cat "$JOIN_CMD_FILE") --node-name ${NODE_NAME}"
-            echo "Executing: $JOIN_CMD"
-            eval $JOIN_CMD
+
+            # Validate file exists and is non-empty
+            if [ ! -s "$JOIN_CMD_FILE" ]; then
+              echo "ERROR: Join command file is missing or empty: $JOIN_CMD_FILE"
+              exit 1
+            fi
+
+            # Validate file contains exactly one line
+            if [ "$(grep -c '' "$JOIN_CMD_FILE")" -ne 1 ]; then
+              echo "ERROR: Join command file must contain exactly one line."
+              exit 1
+            fi
+
+            # Validate content matches expected kubeadm join format
+            JOIN_CMD_CONTENT=$(cat "$JOIN_CMD_FILE")
+            if ! echo "$JOIN_CMD_CONTENT" | grep -qE '^kubeadm join ([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5} --token [a-z0-9]{6}\.[a-z0-9]{16} --discovery-token-ca-cert-hash sha256:[a-f0-9]{64}$'; then
+              echo "ERROR: Join command file does not match expected kubeadm join format."
+              echo "Content: $JOIN_CMD_CONTENT"
+              exit 1
+            fi
+
+            echo "Executing join command from: $JOIN_CMD_FILE"
+            bash -c "$JOIN_CMD_CONTENT --node-name ${NODE_NAME}"
             sleep 30
             echo "Updating the kubelet arguments."
             sed -i 's/^shutdownGracePeriod:.*/shutdownGracePeriod: 30s/' /var/lib/kubelet/config.yaml
@@ -396,6 +433,11 @@
             # Reload systemd and restart kubelet to apply changes
             systemctl daemon-reload
             systemctl restart kubelet
+{% if kafka_disk_entry is not none %}
+            # First boot: the Node object and kubelet client certificate may take
+            # minutes to become usable after the join, so retry for up to 5 minutes.
+            /usr/local/bin/local-disk-prep.sh --label-only --purpose kafka --entry {{ kafka_disk_entry.name | quote }} --node "{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}" --status-dir {{ k8s_client_mount_path }}/local_disk_mapping --label-retries 60 --label-interval 5 || true
+{% endif %}
             # Mark initialization complete so all of above is skipped on reboot!
             touch "$MARKER"
             echo "Cloud-Init has completed successfully."
@@ -411,6 +453,9 @@
             systemctl daemon-reload
             systemctl restart kubelet
             
+{% if kafka_disk_entry is not none %}
+            /usr/local/bin/local-disk-prep.sh --label-only --purpose kafka --entry {{ kafka_disk_entry.name | quote }} --node "{{ "{{" }} ds.meta_data.instance_data.v1.local_ipv4 {{ "}}" }}" --status-dir {{ k8s_client_mount_path }}/local_disk_mapping || true
+{% endif %}
             # CRI and kubelet already enabled above
             systemctl status kubelet
             echo "Cloud-Init finished successfully after the reboot."
