@@ -1,0 +1,650 @@
+# Copyright 2026 Dell Inc. or its subsidiaries. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ---------------------------------------------------------------------------
+# Install GitLab CE and configure it for the Omnia pipeline, without running
+# setup_gitlab_project.py. The play does what that script does (project, pipeline
+# files, input and test templates, CI/CD variables, host keys) and also installs
+# GitLab and a GitLab Runner.
+#
+# Usage (see gitlab_vars.example.yml for the variables):
+#   ansible-playbook -i localhost, -c local gitlab_install_configure.yml -e @gitlab_vars.yml
+#   ansible-playbook -i gitlab-host, gitlab_install_configure.yml -e @gitlab_vars.yml --tags project,variables
+#
+# Tags: install, runner, project, files, variables
+# Run it on the GitLab host (EL 8/9/10). The omnia checkout (gitlab_omnia_root) and
+# pipeline_config.yml must be on that host.
+# ---------------------------------------------------------------------------
+- name: Install and configure GitLab for the Omnia pipeline
+  hosts: "{{ gitlab_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+  vars:
+    gitlab_project_name: omnia-pipeline
+    gitlab_namespace: root
+    gitlab_omnia_root: "{{ playbook_dir }}/../../.."
+    gitlab_pipeline_dir: "{{ playbook_dir }}/.."
+    gitlab_pipeline_config: "{{ gitlab_pipeline_dir }}/pipeline_config.yml"
+    gitlab_datasets: []
+    gitlab_self_signed_cert: true
+    gitlab_validate_certs: false
+    gitlab_manage_firewall: true
+    gitlab_install_runner: true
+    gitlab_runner_name: omnia-runner
+    gitlab_runner_tags: []
+    gitlab_scan_host_keys: false
+    gitlab_target_pass: {}
+    gitlab_pipeline_api_token: ""
+    gitlab_token_name: omnia-pipeline-setup
+    gitlab_host_name: "{{ gitlab_external_url | urlsplit('hostname') }}"
+    gitlab_cert_dir: /etc/gitlab/ssl
+    gitlab_cert: "{{ gitlab_cert_dir }}/{{ gitlab_host_name }}.crt"
+    gitlab_key: "{{ gitlab_cert_dir }}/{{ gitlab_host_name }}.key"
+    gitlab_api: "{{ gitlab_external_url | regex_replace('/+$', '') }}/api/v4"
+    gitlab_project_path: "{{ gitlab_namespace }}/{{ gitlab_project_name }}"
+    gitlab_project_api_path: "{{ gitlab_project_path | replace('/', '%2F') }}"
+    gitlab_staging: /var/tmp/omnia-gitlab-stage
+  module_defaults:
+    ansible.builtin.uri:
+      headers:
+        PRIVATE-TOKEN: "{{ gitlab_api_token }}"
+      validate_certs: "{{ gitlab_validate_certs }}"
+      timeout: 60
+
+  pre_tasks:
+    - name: Check the required variables
+      ansible.builtin.assert:
+        that:
+          - gitlab_external_url is defined and gitlab_external_url is match('^https?://')
+          - gitlab_root_password is defined and gitlab_root_password | length >= 8
+          - gitlab_api_token is defined and gitlab_api_token | length >= 20
+          - ansible_os_family == 'RedHat'
+        fail_msg: >-
+          Set gitlab_external_url (http(s)://host), gitlab_root_password (8+ characters) and
+          gitlab_api_token (20+ characters, becomes the root personal access token) and run on an EL host.
+      no_log: true
+      tags: always
+
+    - name: Check the omnia checkout and the pipeline files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: gitlab_paths
+      failed_when: not gitlab_paths.stat.exists
+      loop:
+        - "{{ gitlab_omnia_root }}/src/main"
+        - "{{ gitlab_pipeline_dir }}/.gitlab-ci.yml"
+        - "{{ gitlab_pipeline_config }}"
+      tags: [project, files, variables]
+
+    - name: Read pipeline_config.yml
+      ansible.builtin.slurp:
+        src: "{{ gitlab_pipeline_config }}"
+      register: gitlab_cfg_raw
+      tags: [project, files, variables]
+
+    - name: Parse pipeline_config.yml
+      ansible.builtin.set_fact:
+        gitlab_cfg: "{{ gitlab_cfg_raw.content | b64decode | from_yaml }}"
+      tags: [project, files, variables]
+
+    - name: List the clusters
+      ansible.builtin.set_fact:
+        gitlab_cluster_names: "{{ (gitlab_cfg.global.clusters | default('cluster1', true)).split(',') | map('trim') | reject('equalto', '') | list }}"
+      tags: [project, files, variables]
+
+  tasks:
+    # ------------------------------------------------------------------ install
+    - name: Install the packages GitLab needs
+      ansible.builtin.dnf:
+        name: [curl, openssh-server, openssl, policycoreutils, perl, git, rsync]
+        state: present
+      tags: [install, project]
+
+    - name: Enable sshd
+      ansible.builtin.service:
+        name: sshd
+        state: started
+        enabled: true
+      tags: install
+
+    - name: Check whether firewalld runs
+      ansible.builtin.command: systemctl is-active firewalld
+      register: gitlab_firewalld
+      changed_when: false
+      failed_when: false
+      when: gitlab_manage_firewall | bool
+      tags: install
+
+    - name: Open http and https
+      ansible.builtin.command: "firewall-cmd --permanent --add-service={{ item }}"
+      register: gitlab_fw_add
+      changed_when: "'ALREADY_ENABLED' not in gitlab_fw_add.stderr and 'ALREADY_ENABLED' not in gitlab_fw_add.stdout"
+      notify: Reload firewalld
+      loop: [http, https]
+      when: gitlab_manage_firewall | bool and gitlab_firewalld.stdout | default('') == 'active'
+      tags: install
+
+    - name: Create the certificate directory
+      ansible.builtin.file:
+        path: "{{ gitlab_cert_dir }}"
+        state: directory
+        mode: "0755"
+        owner: root
+        group: root
+      when: gitlab_self_signed_cert | bool and gitlab_external_url is match('^https')
+      tags: install
+
+    - name: Create a self-signed certificate (the setup script trusts /etc/gitlab/ssl/<host>.crt)
+      ansible.builtin.command: >-
+        openssl req -x509 -nodes -newkey rsa:4096 -sha256 -days 825
+        -keyout {{ gitlab_key }} -out {{ gitlab_cert }}
+        -subj "/CN={{ gitlab_host_name }}"
+        -addext "subjectAltName={{ ('IP:' if gitlab_host_name is match('^[0-9.]+$') else 'DNS:') ~ gitlab_host_name }}"
+      args:
+        creates: "{{ gitlab_cert }}"
+      when: gitlab_self_signed_cert | bool and gitlab_external_url is match('^https')
+      tags: install
+
+    - name: Protect the private key
+      ansible.builtin.file:
+        path: "{{ gitlab_key }}"
+        mode: "0600"
+        owner: root
+        group: root
+      when: gitlab_self_signed_cert | bool and gitlab_external_url is match('^https')
+      tags: install
+
+    - name: Trust the certificate on this host (runner jobs, git, python requests)
+      ansible.builtin.copy:
+        src: "{{ gitlab_cert }}"
+        dest: "/etc/pki/ca-trust/source/anchors/gitlab-{{ gitlab_host_name }}.crt"
+        remote_src: true
+        mode: "0644"
+      register: gitlab_trust
+      when: gitlab_self_signed_cert | bool and gitlab_external_url is match('^https')
+      tags: install
+
+    - name: Update the CA trust store
+      ansible.builtin.command: update-ca-trust extract
+      changed_when: true
+      when: gitlab_trust is changed
+      tags: install
+
+    - name: Create /etc/gitlab
+      ansible.builtin.file:
+        path: /etc/gitlab
+        state: directory
+        mode: "0775"
+        owner: root
+        group: root
+      tags: install
+
+    - name: Configure GitLab (gitlab.rb)
+      ansible.builtin.blockinfile:
+        path: /etc/gitlab/gitlab.rb
+        create: true
+        mode: "0600"
+        owner: root
+        group: root
+        marker: "# {mark} ANSIBLE MANAGED OMNIA PIPELINE SETTINGS"
+        block: |
+          external_url '{{ gitlab_external_url }}'
+          {% if gitlab_external_url is match('^https') %}
+          letsencrypt['enable'] = false
+          nginx['redirect_http_to_https'] = true
+          {% if gitlab_self_signed_cert | bool %}
+          nginx['ssl_certificate'] = '{{ gitlab_cert }}'
+          nginx['ssl_certificate_key'] = '{{ gitlab_key }}'
+          {% endif %}
+          {% endif %}
+          {% if gitlab_extra_config is defined %}
+          {{ gitlab_extra_config }}
+          {% endif %}
+      notify: Reconfigure GitLab
+      tags: install
+
+    - name: Add the GitLab CE package repository
+      ansible.builtin.shell: >-
+        set -o pipefail &&
+        curl --fail --location https://packages.gitlab.com/install/repositories/gitlab/gitlab-ce/script.rpm.sh | bash
+      args:
+        executable: /bin/bash
+        creates: /etc/yum.repos.d/gitlab_gitlab-ce.repo
+      tags: install
+
+    - name: Install GitLab CE (the first install runs gitlab-ctl reconfigure)
+      ansible.builtin.dnf:
+        name: "gitlab-ce{{ '-' ~ gitlab_version if gitlab_version is defined else '' }}"
+        state: present
+      environment:
+        EXTERNAL_URL: "{{ gitlab_external_url }}"
+        GITLAB_ROOT_PASSWORD: "{{ gitlab_root_password }}"
+      no_log: true
+      tags: install
+
+    - name: Run pending handlers (reconfigure) before using GitLab
+      ansible.builtin.meta: flush_handlers
+      tags: always
+
+    - name: Wait for GitLab
+      ansible.builtin.uri:
+        url: "{{ gitlab_external_url }}/users/sign_in"
+        headers: {}
+        status_code: 200
+      register: gitlab_up
+      until: gitlab_up.status == 200
+      retries: 60
+      delay: 10
+      tags: [install, runner, project, files, variables]
+
+    # ------------------------------------------------------------------ API token
+    - name: Check whether the API token already works
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/personal_access_tokens/self"
+        status_code: [200, 401]
+      register: gitlab_token_check
+      tags: [install, runner, project, files, variables]
+
+    - name: Create the root personal access token with the given value
+      ansible.builtin.shell: |
+        gitlab-rails runner "
+        user = User.find_by_username('root')
+        token = user.personal_access_tokens.build(
+          name: '{{ gitlab_token_name }}',
+          scopes: [:api, :read_repository, :write_repository],
+          expires_at: 90.days.from_now.to_date
+        )
+        token.set_token(ENV['GITLAB_SETUP_TOKEN'])
+        token.save!
+        "
+      environment:
+        GITLAB_SETUP_TOKEN: "{{ gitlab_api_token }}"
+      no_log: true
+      changed_when: true
+      when: gitlab_token_check.status == 401
+      tags: [install, runner, project, files, variables]
+
+    # ------------------------------------------------------------------ project
+    - name: Look for the project
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects/{{ gitlab_project_api_path }}"
+        status_code: [200, 404]
+      register: gitlab_project_lookup
+      tags: [runner, project, files, variables]
+
+    - name: Look up the namespace
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/namespaces/{{ gitlab_namespace | replace('/', '%2F') }}"
+      register: gitlab_ns
+      when: gitlab_project_lookup.status == 404
+      tags: [project]
+
+    - name: Create the project (private)
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects"
+        method: POST
+        body_format: json
+        body:
+          name: "{{ gitlab_project_name }}"
+          path: "{{ gitlab_project_name }}"
+          namespace_id: "{{ gitlab_ns.json.id }}"
+          visibility: private
+          default_branch: main
+        status_code: 201
+      register: gitlab_project_created
+      when: gitlab_project_lookup.status == 404
+      tags: [project]
+
+    - name: Remember the project
+      ansible.builtin.set_fact:
+        gitlab_project: "{{ (gitlab_project_created.json if gitlab_project_created is not skipped else gitlab_project_lookup.json) }}"
+      tags: [runner, project, files, variables]
+
+    # ------------------------------------------------------------------ files
+    - name: Stage the pipeline files, the input templates and the test templates
+      ansible.builtin.shell: |
+        set -euo pipefail
+        rm -rf "$STAGE"
+        mkdir -p "$STAGE/always" "$STAGE/missing"
+
+        # collect_pipeline_files(): always refreshed
+        for f in .gitlab-ci.yml .gitlab-ci-cluster.yml .gitlab-ci-build-stream.yml \
+                 .gitlab-ci-utils.yml pipeline_triggers.py pipeline_config.yml; do
+          [ -f "$PIPELINE_DIR/$f" ] && cp "$PIPELINE_DIR/$f" "$STAGE/always/$f"
+        done
+
+        # collect_input_files() / collect_test_files(): added only when missing,
+        # so inputs edited in GitLab are not overwritten
+        IFS=',' read -ra clusters <<< "$CLUSTERS"
+        IFS=',' read -ra datasets <<< "$DATASETS"
+        if [ -z "$DATASETS" ]; then datasets=(""); fi
+        domains="repo_manager image_build_manager discovery orchestrator telemetry build_stream"
+        test_domains="main repo_manager image_build_manager discovery orchestrator telemetry build_stream"
+        for c in "${clusters[@]}"; do
+          for ds in "${datasets[@]}"; do
+            root="clusters/$c/inputs${ds:+/$ds}"
+            for d in $domains; do
+              src="$OMNIA_ROOT/src/$d/input"
+              [ -d "$src" ] || continue
+              mkdir -p "$STAGE/missing/$root/src/$d"
+              find "$src" -maxdepth 1 -type f -exec cp -t "$STAGE/missing/$root/src/$d" {} +
+            done
+            mkdir -p "$STAGE/missing/$root/src/main"
+            if [ -d "$OMNIA_ROOT/src/main/samples" ]; then
+              find "$OMNIA_ROOT/src/main/samples" -maxdepth 1 -type f -exec cp -t "$STAGE/missing/$root/src/main" {} +
+            fi
+            [ -f "$OMNIA_ROOT/src/main/omnia.env" ] && cp "$OMNIA_ROOT/src/main/omnia.env" "$STAGE/missing/$root/src/main/omnia.env"
+            for d in $test_domains; do
+              for f in test_config.yml test_run_config.yml; do
+                src="$OMNIA_ROOT/test/$d/$f"
+                [ -f "$src" ] || continue
+                mkdir -p "$STAGE/missing/$root/test/$d"
+                cp "$src" "$STAGE/missing/$root/test/$d/$f"
+              done
+            done
+          done
+        done
+      args:
+        executable: /bin/bash
+      environment:
+        STAGE: "{{ gitlab_staging }}"
+        PIPELINE_DIR: "{{ gitlab_pipeline_dir }}"
+        OMNIA_ROOT: "{{ gitlab_omnia_root }}"
+        CLUSTERS: "{{ gitlab_cluster_names | join(',') }}"
+        DATASETS: "{{ gitlab_datasets | join(',') }}"
+      changed_when: false
+      tags: [project, files]
+
+    - name: Clone the project, add the files and push to main
+      ansible.builtin.shell: |
+        set -euo pipefail
+        rm -rf "$STAGE/repo"
+        git clone --quiet "$REPO_URL" "$STAGE/repo"
+        cd "$STAGE/repo"
+        git rev-parse --verify HEAD >/dev/null 2>&1 || git symbolic-ref HEAD refs/heads/main
+        rsync -a "$STAGE/always/" ./
+        rsync -a --ignore-existing "$STAGE/missing/" ./
+        git add -A
+        if git diff --cached --quiet; then
+          echo UNCHANGED
+        else
+          git -c user.name="Omnia Pipeline Setup" -c user.email="root@localhost" \
+            commit --quiet -m "Add/update pipeline and input files" -m "Committed by gitlab_install_configure.yml"
+          git push --quiet origin HEAD:main
+          echo CHANGED
+        fi
+      args:
+        executable: /bin/bash
+      environment: >-
+        {{ {
+          'STAGE': gitlab_staging,
+          'REPO_URL': gitlab_external_url | regex_replace('/+$', '') ~ '/' ~ gitlab_project_path ~ '.git',
+          'GIT_TERMINAL_PROMPT': '0',
+          'GIT_CONFIG_COUNT': '1',
+          'GIT_CONFIG_KEY_0': 'http.extraHeader',
+          'GIT_CONFIG_VALUE_0': 'Authorization: Basic ' ~ ('oauth2:' ~ gitlab_api_token) | b64encode
+        } | combine({'GIT_SSL_CAINFO': gitlab_cert} if (gitlab_self_signed_cert | bool and gitlab_external_url is match('^https')) else {}) }}
+      register: gitlab_push
+      changed_when: "'CHANGED' in gitlab_push.stdout"
+      tags: [project, files]
+
+    - name: Remove the staging directory
+      ansible.builtin.file:
+        path: "{{ gitlab_staging }}"
+        state: absent
+      tags: [project, files]
+
+    # ------------------------------------------------------------------ CI/CD variables
+    - name: Build the variable map from pipeline_config.yml (names and defaults of setup_gitlab_project.py --config)
+      ansible.builtin.set_fact:
+        gitlab_ci_vars: >-
+          {{ gitlab_defaults | combine(lookup('ansible.builtin.template', 'ci_variables.json.j2') | from_json)
+             | combine(gitlab_extra_ci_variables | default({})) }}
+      vars:
+        cfg: "{{ gitlab_cfg }}"
+        gitlab_defaults:
+          EMAIL_RECIPIENTS: ""
+          EMAIL_SENDER: ""
+          SMTP_SERVER: ""
+          SMTP_PORT: "25"
+          UTILS_ENABLE: "false"
+          UTILS_MODE: default_logs
+          BUILD_STREAM_ENABLE: "false"
+      tags: [variables]
+
+    - name: Put the OIM passwords from gitlab_target_pass in place
+      ansible.builtin.set_fact:
+        gitlab_ci_vars: >-
+          {{ gitlab_ci_vars | combine({item.key | upper ~ '_TARGET_PASS': item.value}) }}
+      loop: "{{ gitlab_target_pass | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      no_log: true
+      tags: [variables]
+
+    - name: Create the CI/CD variables
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects/{{ gitlab_project.id }}/variables"
+        method: POST
+        body_format: json
+        body:
+          key: "{{ item.key }}"
+          value: "{{ item.value }}"
+          variable_type: env_var
+          protected: "{{ item.key is match('.*_TARGET_PASS$') }}"
+          masked: false
+        status_code: [201, 400]
+      register: gitlab_var_create
+      loop: "{{ gitlab_ci_vars | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      no_log: true
+      tags: [variables]
+
+    - name: Update the CI/CD variables that exist already
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects/{{ gitlab_project.id }}/variables/{{ item.item.key }}"
+        method: PUT
+        body_format: json
+        body:
+          value: "{{ item.item.value }}"
+          variable_type: env_var
+          protected: "{{ item.item.key is match('.*_TARGET_PASS$') }}"
+          masked: false
+        status_code: 200
+      loop: "{{ gitlab_var_create.results | selectattr('status', 'equalto', 400) | list }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      no_log: true
+      tags: [variables]
+
+    - name: Scan the OIM host keys (ssh-keyscan from this host)
+      ansible.builtin.command: "ssh-keyscan -T 10 -t ed25519,ecdsa,rsa {{ item.value }}"
+      register: gitlab_hostkeys
+      changed_when: false
+      failed_when: false
+      loop: "{{ gitlab_ci_vars | dict2items | selectattr('key', 'match', '.*_TARGET_IP$') | selectattr('value') | list }}"
+      loop_control:
+        label: "{{ item.key }}"
+      when: gitlab_scan_host_keys | bool
+      tags: [variables]
+
+    - name: Store the host keys as protected File variables <CLUSTER>_SSH_KNOWN_HOSTS
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects/{{ gitlab_project.id }}/variables"
+        method: POST
+        body_format: json
+        body:
+          key: "{{ item.item.key | regex_replace('_TARGET_IP$', '_SSH_KNOWN_HOSTS') }}"
+          value: "{{ item.stdout_lines | reject('match', '^#') | join('\n') }}\n"
+          variable_type: file
+          protected: true
+        status_code: [201, 400]
+      register: gitlab_hostkey_create
+      loop: "{{ gitlab_hostkeys.results | default([]) | rejectattr('stdout', 'equalto', '') | list }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      when: gitlab_scan_host_keys | bool
+      tags: [variables]
+
+    - name: Update the host key variables that exist already
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects/{{ gitlab_project.id }}/variables/{{ item.item.item.key | regex_replace('_TARGET_IP$', '_SSH_KNOWN_HOSTS') }}"
+        method: PUT
+        body_format: json
+        body:
+          value: "{{ item.item.stdout_lines | reject('match', '^#') | join('\n') }}\n"
+          variable_type: file
+          protected: true
+        status_code: 200
+      loop: "{{ gitlab_hostkey_create.results | default([]) | selectattr('status', 'defined') | selectattr('status', 'equalto', 400) | list }}"
+      loop_control:
+        label: "{{ item.item.item.key }}"
+      when: gitlab_scan_host_keys | bool
+      tags: [variables]
+
+    - name: Store PIPELINE_API_TOKEN (project access token, read_api, Reporter) when given
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects/{{ gitlab_project.id }}/variables"
+        method: POST
+        body_format: json
+        body:
+          key: PIPELINE_API_TOKEN
+          value: "{{ gitlab_pipeline_api_token }}"
+          protected: true
+          masked: true
+        status_code: [201, 400]
+      register: gitlab_api_var
+      no_log: true
+      when: gitlab_pipeline_api_token | length > 0
+      tags: [variables]
+
+    - name: Update PIPELINE_API_TOKEN when it exists already
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/projects/{{ gitlab_project.id }}/variables/PIPELINE_API_TOKEN"
+        method: PUT
+        body_format: json
+        body:
+          value: "{{ gitlab_pipeline_api_token }}"
+          protected: true
+          masked: true
+        status_code: 200
+      no_log: true
+      when: gitlab_pipeline_api_token | length > 0 and gitlab_api_var.status | default(201) == 400
+      tags: [variables]
+
+    # ------------------------------------------------------------------ runner
+    - name: Install the packages the pipeline jobs need on the runner
+      ansible.builtin.dnf:
+        name: [python3, python3-pyyaml, python3-requests, git, openssh-clients, rsync]
+        state: present
+      when: gitlab_install_runner | bool
+      tags: runner
+
+    - name: Install sshpass (EPEL or an enabled repository on RHEL)
+      ansible.builtin.dnf:
+        name: sshpass
+        state: present
+      register: gitlab_sshpass
+      failed_when: false
+      when: gitlab_install_runner | bool
+      tags: runner
+
+    - name: Warn when sshpass is missing
+      ansible.builtin.debug:
+        msg: "sshpass could not be installed; the pipeline jobs need it. Enable EPEL or install it by hand."
+      when: gitlab_install_runner | bool and gitlab_sshpass.failed | default(false)
+      tags: runner
+
+    - name: Add the GitLab Runner package repository
+      ansible.builtin.shell: >-
+        set -o pipefail &&
+        curl --fail --location https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.rpm.sh | bash
+      args:
+        executable: /bin/bash
+        creates: /etc/yum.repos.d/runner_gitlab-runner.repo
+      when: gitlab_install_runner | bool
+      tags: runner
+
+    - name: Install GitLab Runner
+      ansible.builtin.dnf:
+        name: gitlab-runner
+        state: present
+      when: gitlab_install_runner | bool
+      tags: runner
+
+    - name: Check whether the runner is registered
+      ansible.builtin.command: "grep -q 'name = \"{{ gitlab_runner_name }}\"' /etc/gitlab-runner/config.toml"
+      register: gitlab_runner_registered
+      changed_when: false
+      failed_when: false
+      when: gitlab_install_runner | bool
+      tags: runner
+
+    - name: Create a project runner (authentication token)
+      ansible.builtin.uri:
+        url: "{{ gitlab_api }}/user/runners"
+        method: POST
+        body_format: json
+        body:
+          runner_type: project_type
+          project_id: "{{ gitlab_project.id }}"
+          description: "{{ gitlab_runner_name }}"
+          tag_list: "{{ gitlab_runner_tags }}"
+          run_untagged: true
+        status_code: 201
+      register: gitlab_runner_created
+      no_log: true
+      when: gitlab_install_runner | bool and gitlab_runner_registered.rc != 0
+      tags: runner
+
+    - name: Register the runner with the shell executor
+      ansible.builtin.command:
+        argv: >-
+          {{ ['gitlab-runner', 'register', '--non-interactive',
+              '--url', gitlab_external_url,
+              '--token', gitlab_runner_created.json.token,
+              '--name', gitlab_runner_name,
+              '--executor', 'shell']
+             + (['--tls-ca-file', gitlab_cert] if (gitlab_self_signed_cert | bool and gitlab_external_url is match('^https')) else []) }}
+      no_log: true
+      changed_when: true
+      when: gitlab_install_runner | bool and gitlab_runner_registered.rc != 0
+      tags: runner
+
+    - name: Start the runner service
+      ansible.builtin.service:
+        name: gitlab-runner
+        state: started
+        enabled: true
+      when: gitlab_install_runner | bool
+      tags: runner
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "GitLab:   {{ gitlab_external_url }}"
+          - "Project:  {{ gitlab_project.web_url | default(gitlab_external_url ~ '/' ~ gitlab_project_path) }}"
+          - "Next: set <CLUSTER>_TARGET_IP / _TARGET_PASS if not done, edit clusters/<name>/inputs/ in the repo,"
+          - "      then run CI/CD > Pipelines > Run pipeline."
+      tags: always
+
+  handlers:
+    - name: Reload firewalld
+      ansible.builtin.command: firewall-cmd --reload
+      changed_when: true
+
+    - name: Reconfigure GitLab
+      ansible.builtin.command: gitlab-ctl reconfigure
+      changed_when: true

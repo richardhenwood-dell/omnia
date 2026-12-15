@@ -1,0 +1,56 @@
+# Variables for gitlab_install_configure.yml. Copy to gitlab_vars.yml and edit.
+# Keep the secrets out of the file: use ansible-vault, or pass them with -e on the command line.
+
+# ---- Required ---------------------------------------------------------------
+# URL GitLab is reached at (must resolve from this host and from the runner).
+# With https a self-signed certificate is created in /etc/gitlab/ssl/<host>.crt.
+gitlab_external_url: "https://gitlab.example.com"
+
+# Password of the GitLab root user (used at the first install only; 8+ characters).
+gitlab_root_password: "change-me-please"
+
+# Value of the root personal access token the play creates and then uses for the API
+# and for git (20+ characters, letters, digits, "-" and "_"; e.g. glpat-<20 chars>).
+gitlab_api_token: "glpat-change-me-0123456789"
+
+# ---- Project ----------------------------------------------------------------
+gitlab_project_name: omnia-pipeline
+gitlab_namespace: root
+
+# Omnia checkout (the folder that contains src/ and test/) and the pipeline folder.
+# Defaults are relative to the playbook; override them when it is run from elsewhere.
+# gitlab_omnia_root: /root/omnia
+# gitlab_pipeline_dir: /root/omnia/test/pipeline
+# gitlab_pipeline_config: /root/omnia/test/pipeline/pipeline_config.yml
+
+# Datasets to create under clusters/<cluster>/inputs/<dataset>/ (empty = inputs/ directly).
+gitlab_datasets: []
+
+# ---- Secrets stored as CI/CD variables ---------------------------------------
+# <CLUSTER>_TARGET_PASS of every cluster (protected variable). Empty = set it in the GitLab UI.
+gitlab_target_pass: {}
+#  cluster1: "oim-root-password"
+
+# Store each OIM host key as <CLUSTER>_SSH_KNOWN_HOSTS (ssh-keyscan from this host, like
+# --scan-host-keys). Compare the fingerprint with ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on the OIM.
+gitlab_scan_host_keys: false
+
+# Project access token (read_api, role Reporter) for the summary's HTML report. Optional.
+gitlab_pipeline_api_token: ""
+
+# Extra CI/CD variables {NAME: value} (override the ones from pipeline_config.yml).
+# gitlab_extra_ci_variables:
+#   SMTP_SERVER: "smtp.example.com"
+
+# ---- Install options ----------------------------------------------------------
+gitlab_self_signed_cert: true      # false: provide your own certificate through gitlab_extra_config
+gitlab_validate_certs: false       # verify the TLS certificate for the API calls
+gitlab_manage_firewall: true       # open http/https in firewalld when it runs
+# gitlab_version: "18.7.5-ce.0.el10"   # pin a version (default: latest)
+# gitlab_extra_config: |               # extra gitlab.rb lines
+#   gitlab_rails['smtp_enable'] = false
+
+# ---- Runner -------------------------------------------------------------------
+gitlab_install_runner: true        # install gitlab-runner (shell executor) on this host and register it
+gitlab_runner_name: omnia-runner
+gitlab_runner_tags: []

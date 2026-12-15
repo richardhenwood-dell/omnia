@@ -1,0 +1,51 @@
+{#- Builds the flat CI/CD variable map that setup_gitlab_project.py --config builds from
+    pipeline_config.yml (load_pipeline_config). Renders a JSON object {NAME: value}. -#}
+{%- set g = cfg.global | default({}, true) -%}
+{%- set cluster_names = (g.clusters | default('cluster1', true)).split(',') | map('trim') | reject('equalto', '') | list -%}
+{%- set ns = namespace(v={'CLUSTERS': cluster_names | join(',')}) -%}
+{%- set email = g.email | default({}, true) -%}
+{%- for k, name in [('recipients', 'EMAIL_RECIPIENTS'), ('sender', 'EMAIL_SENDER'), ('smtp_server', 'SMTP_SERVER'), ('smtp_port', 'SMTP_PORT')] -%}
+{%- if email[k] | default('', true) -%}{%- set ns.v = ns.v | combine({name: email[k] | string}) -%}{%- endif -%}
+{%- endfor -%}
+{%- for k, name in [('utils_enable', 'UTILS_ENABLE'), ('utils_mode', 'UTILS_MODE'), ('build_stream_enable', 'BUILD_STREAM_ENABLE')] -%}
+{%- if g[k] is defined and g[k] is not none -%}{%- set ns.v = ns.v | combine({name: g[k] | string}) -%}{%- endif -%}
+{%- endfor -%}
+{%- for cluster in cluster_names -%}
+{%- set c = cfg[cluster] | default({}, true) -%}
+{%- set p = cluster | upper -%}
+{%- set ns.v = ns.v | combine({p ~ '_TARGET_IP': '', p ~ '_TARGET_USER': 'root', p ~ '_TARGET_PASS': ''}) -%}
+{%- for sect, k, suffix in [
+    ('connection', 'target_ip', 'TARGET_IP'),
+    ('connection', 'target_user', 'TARGET_USER'),
+    ('omnia', 'repo', 'OMNIA_REPO'),
+    ('omnia', 'branch', 'OMNIA_BRANCH'),
+    ('omnia', 'install_path', 'OMNIA_INSTALL_PATH'),
+    ('vault', 'server_url', 'BAO_SERVER_URL'),
+    ('vault', 'auth_role', 'BAO_AUTH_ROLE'),
+    ('vault', 'secret_path', 'BAO_DATA_PATH')] -%}
+{%- set val = (c[sect] | default({}, true))[k] | default('', true) -%}
+{%- if val -%}{%- set ns.v = ns.v | combine({p ~ '_' ~ suffix: val | string}) -%}{%- endif -%}
+{%- endfor -%}
+{%- for sect, mapping in [
+    ('pipeline', [('pipeline_mode', 'PIPELINE_MODE'), ('domains', 'DOMAINS'), ('enable_setup', 'ENABLE_SETUP'),
+                  ('enable_discovery', 'ENABLE_DISCOVERY'), ('test_mode', 'TEST_MODE'), ('dry_run', 'DRY_RUN'),
+                  ('verbose', 'VERBOSE'), ('skip_stages', 'SKIP_STAGES'), ('dataset', 'DATASET'),
+                  ('allow_degraded_pxeboot', 'ALLOW_DEGRADED_PXEBOOT'), ('pxeboot_min_nodes', 'PXEBOOT_MIN_NODES')]),
+    ('deploy_tags', [('repo_manager', 'REPO_MANAGER_TAGS'), ('image_build_manager', 'IMAGE_BUILD_MANAGER_TAGS'),
+                     ('discovery', 'DISCOVERY_TAGS'), ('orchestrator', 'ORCHESTRATOR_TAGS'),
+                     ('telemetry', 'TELEMETRY_TAGS'), ('build_stream', 'BUILD_STREAM_TAGS')]),
+    ('test_commands', [('test_main', 'TEST_MAIN_CMD'), ('repo_manager', 'TEST_REPO_MANAGER_CMD'),
+                       ('image_build_manager', 'TEST_IMAGE_BUILD_MANAGER_CMD'), ('discovery', 'TEST_DISCOVERY_CMD'),
+                       ('orchestrator', 'TEST_ORCHESTRATOR_CMD'), ('telemetry', 'TEST_TELEMETRY_CMD'),
+                       ('build_stream', 'TEST_BUILD_STREAM_CMD'), ('utils', 'TEST_UTILS_CMD')])] -%}
+{%- set block = c[sect] | default({}, true) -%}
+{%- for k, suffix in mapping -%}
+{%- set val = block[k] | default(none) -%}
+{%- if val is mapping -%}
+{%- set val = val.items() | map('join', '=') | join(',') -%}
+{%- endif -%}
+{%- if val is not none -%}{%- set ns.v = ns.v | combine({p ~ '_' ~ suffix: val | string}) -%}{%- endif -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- endfor -%}
+{{ ns.v | to_json }}
